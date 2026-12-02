@@ -197,6 +197,30 @@ impl BnAuthApp {
                             preview.candidate.service_time_sync.battlenet.as_ref(),
                         )
                         .map(|battlenet| bnauth_core::ServiceTimeSync { battlenet });
+                    let mut candidate_view = preview.candidate.file_view();
+                    if let Some(clock) = &replacement_clock {
+                        candidate_view.service_time_sync = clock;
+                    }
+                    if self
+                        .runtime
+                        .app
+                        .current
+                        .as_ref()
+                        .is_some_and(|current| candidate_view == current.file_view())
+                    {
+                        if self
+                            .runtime
+                            .pending_clock_record
+                            .as_ref()
+                            .is_some_and(|record| {
+                                candidate_view.service_time_sync.battlenet.as_ref() == Some(record)
+                            })
+                        {
+                            self.runtime.clear_pending_clock_save();
+                        }
+                        self.notify("資料未變更，無需還原。");
+                        return false;
+                    }
                     let submitted = self.runtime.app.restore_from_preview(|| {
                         let mut candidate = form
                             .loaded
