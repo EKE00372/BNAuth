@@ -1,7 +1,7 @@
 use super::*;
 use crate::runtime::{ImportForm, PendingImport, SYNCING_NOTICE};
 use bnauth_app::{Event, Phase};
-use bnauth_core::{DEFAULT_GROUP_NAME, ErrorCode, OperationError, VaultSnapshot};
+use bnauth_core::{ErrorCode, OperationError, VaultSnapshot};
 
 fn error_parts(message: Option<&str>, fallback: ErrorCode) -> (&str, Option<&str>) {
     message
@@ -183,6 +183,20 @@ impl ActionButtons {
     }
 }
 
+pub(super) const NO_AVAILABLE_RECOVERY_GROUP: &str = "無可用分組";
+
+pub(super) fn select_available_recovery_group(model: &VaultModel, group: &mut u64) -> bool {
+    let available = |id| model.group_count(id) < crate::model::MAX_GROUP_ENTRIES;
+    if model.group_name(*group).is_some() && available(*group) {
+        return true;
+    }
+    if let Some(target) = model.groups.iter().find(|target| available(target.id)) {
+        *group = target.id;
+        return true;
+    }
+    false
+}
+
 pub(super) fn recovery_footer(
     ui: &mut egui::Ui,
     model: &VaultModel,
@@ -191,26 +205,35 @@ pub(super) fn recovery_footer(
     buttons: ActionButtons,
     action_enabled: bool,
 ) -> (bool, bool) {
-    buttons.show_row(ui, action_enabled, |ui| {
+    let has_destination = select_available_recovery_group(model, group);
+    buttons.show_row(ui, action_enabled && has_destination, |ui| {
         ui.label(label);
-        let name = model.group_name(*group).unwrap_or(DEFAULT_GROUP_NAME);
+        let name = if has_destination {
+            model.group_name(*group).unwrap()
+        } else {
+            NO_AVAILABLE_RECOVERY_GROUP
+        };
         let width = ui.available_width().clamp(36.0, 144.0);
-        ui.allocate_ui(egui::vec2(width, ui.available_height()), |ui| {
-            egui::ComboBox::from_id_salt("recovery_destination")
-                .selected_text(clipped_button_label(
-                    ui,
-                    name,
-                    width - ui.spacing().icon_width,
-                ))
-                .width(width)
-                .wrap_mode(egui::TextWrapMode::Truncate)
-                .show_ui(ui, |ui| {
-                    for target in &model.groups {
-                        ui.selectable_value(group, target.id, &target.name);
-                    }
-                })
-                .response
-                .on_hover_text(name);
+        ui.add_enabled_ui(has_destination, |ui| {
+            ui.allocate_ui(egui::vec2(width, ui.available_height()), |ui| {
+                egui::ComboBox::from_id_salt("recovery_destination")
+                    .selected_text(clipped_button_label(
+                        ui,
+                        name,
+                        width - ui.spacing().icon_width,
+                    ))
+                    .width(width)
+                    .wrap_mode(egui::TextWrapMode::Truncate)
+                    .show_ui(ui, |ui| {
+                        for target in model.groups.iter().filter(|target| {
+                            model.group_count(target.id) < crate::model::MAX_GROUP_ENTRIES
+                        }) {
+                            ui.selectable_value(group, target.id, &target.name);
+                        }
+                    })
+                    .response
+                    .on_hover_text(name);
+            });
         });
     })
 }

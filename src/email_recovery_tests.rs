@@ -222,14 +222,18 @@ fn email_recovery_saves_a_valid_secret_before_showing_success() {
     };
     let confirmed_name = "預覽後修正的名稱";
     let confirmed_note = "預覽後修改的備註";
-    let mut original = VaultSnapshot::new_empty();
-    let target_group = uuid::Uuid::new_v4();
-    original.groups.push(bnauth_core::Group {
-        id: target_group,
-        name: "恢復目標".into(),
-        sort_order: 1,
-        is_ungrouped: false,
-    });
+    let mut original = large_list_vault();
+    original.groups.truncate(3);
+    original.groups[1].name = "恢復目標".into();
+    original.groups[2].name = "已滿分組".into();
+    original.authenticators = original.authenticators[100..199]
+        .iter()
+        .chain(&original.authenticators[200..300])
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    original.validate().unwrap();
+    let target_group = original.groups[1].id;
     let mut ui = ready(original.clone());
     let (sender, requests) = mock_reply(&mut ui);
     open_form(&mut ui);
@@ -316,6 +320,12 @@ fn email_recovery_saves_a_valid_secret_before_showing_success() {
     assert!(!ui.app.runtime.app.has_pending());
     assert_eq!(current(&ui), &original);
     assert!(ui.points(message).is_empty());
+    for editor in [
+        DialogEditor::RecoveryName,
+        DialogEditor::RecoveryDescription,
+    ] {
+        assert!(ui.ctx.read_response(editor.id()).unwrap().enabled());
+    }
 
     replace(&mut ui, DialogEditor::RecoveryName, "");
     click(&mut ui, "確認");
@@ -335,12 +345,17 @@ fn email_recovery_saves_a_valid_secret_before_showing_success() {
     replace(&mut ui, DialogEditor::RecoveryDescription, confirmed_note);
     assert_eq!(requests.get(), 1);
 
+    let full_labels = ui.points("已滿分組").len();
+    let target_labels = ui.points("恢復目標").len();
     let dropdown = ui
         .points("預設")
         .into_iter()
         .max_by(|a, b| a.y.total_cmp(&b.y))
         .expect("recovery destination dropdown");
     click_at(&mut ui, dropdown);
+    // Background tabs remain painted behind the modal; only a new popup label is an option.
+    assert_eq!(ui.points("已滿分組").len(), full_labels);
+    assert_eq!(ui.points("恢復目標").len(), target_labels + 1);
     let option = ui
         .points("恢復目標")
         .into_iter()
@@ -355,11 +370,18 @@ fn email_recovery_saves_a_valid_secret_before_showing_success() {
     });
     let saved = current(&ui);
     assert_eq!(saved.revision, original.revision + 1);
-    let [record] = saved.authenticators.as_slice() else {
-        panic!("expected one saved authenticator");
-    };
+    assert_eq!(
+        saved.authenticators.len(),
+        original.authenticators.len() + 1
+    );
+    assert_eq!(
+        &saved.authenticators[..original.authenticators.len()],
+        original.authenticators.as_slice()
+    );
+    let record = saved.authenticators.last().unwrap();
     assert_eq!(record.secret, Secret::from_bytes(SEED));
     assert_eq!(record.group_id, target_group);
+    assert_eq!(record.sort_order, bnauth_core::MAX_GROUP_ENTRIES as u32 - 1);
     assert_eq!(record.name, confirmed_name);
     assert_eq!(record.description, confirmed_note);
     assert_eq!(requests.get(), 1);
@@ -646,8 +668,9 @@ fn email_recovery_at_capacity_stops_before_sending_a_request() {
             open_form(&mut ui);
             fill_recovery_material(&mut ui);
             fill_recovery_name(&mut ui);
+            assert_eq!(ui.points("無可用分組").len(), 1);
             click(&mut ui, "開始恢復");
-            assert!(!ui.points("分組數量已達上限。").is_empty());
+            assert_eq!(ui.points("無可用分組").len(), 1);
         }
         assert_eq!(requests.get(), 0);
         assert!(!ui.app.runtime.recovery.in_progress());

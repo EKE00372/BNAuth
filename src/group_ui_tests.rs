@@ -1315,6 +1315,96 @@ fn import_draft_and_preview_survive_outside_input_and_require_confirmation_to_sa
     );
 }
 
+#[test]
+fn manual_import_hides_full_groups_and_falls_back_to_the_first_available_group() {
+    let mut original = large_list_vault();
+    original.authenticators.truncate(299);
+    original.groups.truncate(4);
+    original.groups[1].name = "已滿".into();
+    original.groups[2].name = "可用一".into();
+    original.groups[3].name = "可用二".into();
+    original.validate().unwrap();
+    let first_available = original.groups[2].id;
+    let expected = import_draft();
+    let mut ui = GroupUi::new();
+    ui.use_memory_vault(original.clone());
+    ui.app.runtime.frame_time = 59_000;
+    ui.open(Dialog::Import(Box::new(import_draft())));
+    assert_eq!(ui.import().group, ui.app.model.groups[2].id);
+    assert!(!ui.app.runtime.app.has_pending());
+
+    ui.click(ui.point("可用一"));
+    assert!(ui.points("預設").is_empty());
+    assert!(ui.points("已滿").is_empty());
+    assert!(!ui.points("可用二").is_empty());
+    ui.click(ui.point("可用二"));
+    assert_eq!(ui.import().group, ui.app.model.groups[3].id);
+    ui.click(ui.point("預覽匯入"));
+    let preview = ui.import().preview.clone();
+    assert!(preview.is_some());
+    assert_eq!(ui.points("9428 7082").len(), 1);
+
+    ui.click(ui.point("可用二"));
+    assert!(ui.points("預設").is_empty());
+    assert!(ui.points("已滿").is_empty());
+    assert!(!ui.points("可用一").is_empty());
+    ui.click(ui.point("可用一"));
+    assert_eq!(ui.import().group, ui.app.model.groups[2].id);
+    assert!(ui.import().preview == preview);
+    assert_eq!(ui.points("9428 7082").len(), 1);
+    // Manual recovery keeps its existing editable metadata after previewing.
+    ui.click(ui.point("名稱 *") + Vec2::new(0.0, 24.0));
+    ui.key(egui::Key::End);
+    ui.type_text("!");
+    ui.click(ui.point("備註") + Vec2::new(0.0, 24.0));
+    ui.key(egui::Key::End);
+    ui.type_text("!");
+    assert!(ui.import().preview == preview);
+    assert_import_preview_is_read_only(&mut ui, &original);
+
+    ui.click(ui.point("確認"));
+    assert!(ui.app.dialog.is_none());
+    drain_memory_app(&mut ui.app.runtime.app);
+    let saved = ui.app.runtime.app.current.as_deref().unwrap();
+    assert_eq!(
+        saved.authenticators.len(),
+        original.authenticators.len() + 1
+    );
+    let added = saved.authenticators.last().unwrap();
+    assert_eq!(added.group_id, first_available);
+    assert_eq!(added.sort_order, 99);
+    assert_eq!(added.name, format!("{}!", expected.name));
+    assert_eq!(added.description, format!("{}!", expected.description));
+    assert_eq!(
+        saved
+            .authenticators
+            .iter()
+            .filter(|record| record.group_id == first_available)
+            .count(),
+        bnauth_core::MAX_GROUP_ENTRIES,
+    );
+}
+
+#[test]
+fn manual_import_with_every_group_full_disables_preview_without_staging_a_save() {
+    let mut original = large_list_vault();
+    original.authenticators.truncate(200);
+    original.groups.truncate(2);
+    original.validate().unwrap();
+    assert!(original.authenticators.len() < bnauth_core::MAX_ENTRIES);
+    let mut ui = GroupUi::new();
+    ui.use_memory_vault(original.clone());
+    ui.open(Dialog::Import(Box::new(import_draft())));
+    assert_eq!(ui.points("無可用分組").len(), 1);
+    ui.click(ui.point("預覽匯入"));
+    assert!(ui.import().preview.is_none());
+    assert!(ui.points("確認").is_empty());
+    assert_import_preview_is_read_only(&mut ui, &original);
+    ui.click(ui.point("×"));
+    assert!(ui.app.dialog.is_none());
+    assert_import_preview_is_read_only(&mut ui, &original);
+}
+
 fn assert_import_preview_is_read_only(ui: &mut GroupUi, saved: &bnauth_core::VaultSnapshot) {
     let runtime = &ui.app.runtime;
     assert_eq!(runtime.app.current.as_deref(), Some(saved));
