@@ -224,6 +224,13 @@ impl Application {
         self.retry_pending(|_| {})
     }
 
+    /// Borrow the candidate retained until saving succeeds or it is discarded.
+    pub fn pending_snapshot(&self) -> Option<&VaultSnapshot> {
+        self.pending
+            .as_ref()
+            .map(|(snapshot, _, _)| snapshot.as_ref())
+    }
+
     pub fn pending_time_sync(&self) -> Option<&bnauth_core::TimeSyncRecord> {
         self.pending
             .as_ref()

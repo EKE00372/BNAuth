@@ -848,11 +848,15 @@ fn email_recovery_reply_failure_keeps_form_open_until_explicit_dialog_close() {
 
 #[test]
 fn recovery_save_retry_cleans_residue_before_writing_and_discard_drops_the_result() {
+    const RESIDUE_PATH: &str =
+        r"D:\BNAuth-fixture\.BNAuth.bnauth.00000000-0000-0000-0000-000000000001.tmp";
     struct RecoverySaveWithResidue {
         attempts: Arc<AtomicUsize>,
         cleanups: Arc<AtomicUsize>,
         occupied: Arc<AtomicBool>,
         cleanup_required: bool,
+        cleanup_error: bnauth_core::ErrorCode,
+        first_record: Option<bnauth_core::Authenticator>,
     }
 
     impl bnauth_app::Repository for RecoverySaveWithResidue {
@@ -868,10 +872,15 @@ fn recovery_save_retry_cleans_residue_before_writing_and_discard_drops_the_resul
             candidate: &VaultSnapshot,
         ) -> Result<bnauth_app::CommitOutcome, String> {
             assert!(!self.cleanup_required);
+            let [record] = candidate.authenticators.as_slice() else {
+                panic!("expected one confirmed authenticator");
+            };
             if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.first_record = Some(record.clone());
                 self.cleanup_required = true;
                 return Err("人工保存失敗，暫存檔被占用".into());
             }
+            assert_eq!(self.first_record.as_ref(), Some(record));
             candidate.validate()?;
             let mut snapshot = candidate.clone();
             snapshot.revision += 1;
@@ -884,7 +893,7 @@ fn recovery_save_retry_cleans_residue_before_writing_and_discard_drops_the_resul
         fn retry_cleanup(&mut self) -> Result<(), String> {
             self.cleanups.fetch_add(1, Ordering::SeqCst);
             if self.occupied.load(Ordering::Acquire) {
-                return Err("暫存檔仍被占用".into());
+                return Err(self.cleanup_error.manual_delete(RESIDUE_PATH).to_string());
             }
             self.cleanup_required = false;
             Ok(())
@@ -895,7 +904,15 @@ fn recovery_save_retry_cleans_residue_before_writing_and_discard_drops_the_resul
         }
     }
 
-    for (email, discard) in [(true, false), (false, false), (true, true)] {
+    for (email, discard, cleanup_error) in [
+        (true, false, bnauth_core::ErrorCode::FileInUse),
+        (false, false, bnauth_core::ErrorCode::FileInUse),
+        (true, true, bnauth_core::ErrorCode::FileInUse),
+        (true, false, bnauth_core::ErrorCode::DeleteFailed),
+        (false, false, bnauth_core::ErrorCode::DeleteFailed),
+        (true, true, bnauth_core::ErrorCode::DeleteFailed),
+        (false, true, bnauth_core::ErrorCode::DeleteFailed),
+    ] {
         let original = VaultSnapshot::new_empty();
         let attempts = Arc::new(AtomicUsize::new(0));
         let cleanups = Arc::new(AtomicUsize::new(0));
@@ -911,6 +928,8 @@ fn recovery_save_retry_cleans_residue_before_writing_and_discard_drops_the_resul
                     cleanups: worker_cleanups.clone(),
                     occupied: worker_occupied.clone(),
                     cleanup_required: false,
+                    cleanup_error,
+                    first_record: None,
                 }),
                 Some(worker_vault.clone()),
             ))
@@ -942,19 +961,57 @@ fn recovery_save_retry_cleans_residue_before_writing_and_discard_drops_the_resul
             ui.app.runtime.app.repository_state.cleanup_required
         });
         assert!(ui.app.runtime.app.has_pending());
+        let confirmed = ui
+            .app
+            .runtime
+            .app
+            .pending_snapshot()
+            .unwrap()
+            .authenticators
+            .last()
+            .unwrap()
+            .clone();
         let commands = frame(&mut ui, true, Vec::new());
         assert!(commands.contains(&egui::ViewportCommand::CancelClose));
         assert!(ui.app.runtime.close_requested);
 
         assert!(ui.points("清理暫存檔").is_empty());
-        click(&mut ui, "重試");
-        until(&mut ui, |ui| {
-            ui.app.runtime.app.error.as_deref() == Some("暫存檔仍被占用")
-        });
-        assert!(ui.app.runtime.app.has_pending());
-        assert!(ui.app.runtime.close_blocked());
-        assert_eq!(current(&ui), &original);
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let failed_cleanups = if cleanup_error == bnauth_core::ErrorCode::DeleteFailed {
+            2
+        } else {
+            1
+        };
+        let cleanup_notice = cleanup_error.manual_delete(RESIDUE_PATH).to_string();
+        for attempt in 1..=failed_cleanups {
+            click(&mut ui, "重試");
+            until(&mut ui, |ui| {
+                !ui.app.runtime.app.cleaning
+                    && ui.app.runtime.app.error.as_deref() == Some(cleanup_notice.as_str())
+            });
+            assert!(ui.app.runtime.app.has_pending());
+            assert!(ui.app.runtime.app.repository_state.cleanup_required);
+            assert!(!ui.app.runtime.app.repository_state.blocked);
+            assert!(ui.app.runtime.close_blocked());
+            assert_eq!(
+                ui.app
+                    .runtime
+                    .app
+                    .pending_snapshot()
+                    .unwrap()
+                    .authenticators
+                    .last(),
+                Some(&confirmed)
+            );
+            assert!(!ui.points(cleanup_error.description()).is_empty());
+            assert!(
+                !ui.points(&format!("請手動刪除下列檔案：\n{RESIDUE_PATH}"))
+                    .is_empty()
+            );
+            assert_eq!(current(&ui), &original);
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(cleanups.load(Ordering::SeqCst), attempt);
+            assert_eq!(requests.get(), usize::from(email));
+        }
 
         if discard {
             let commands = click(&mut ui, "放棄");
@@ -965,7 +1022,7 @@ fn recovery_save_retry_cleans_residue_before_writing_and_discard_drops_the_resul
             assert!(ui.app.runtime.app.error.is_none());
             assert_eq!(current(&ui), &original);
             assert_eq!(attempts.load(Ordering::SeqCst), 1);
-            assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+            assert_eq!(cleanups.load(Ordering::SeqCst), failed_cleanups);
         } else {
             let instant = Instant::now();
             let wall = bnauth_core::now_ms();
@@ -991,7 +1048,7 @@ fn recovery_save_retry_cleans_residue_before_writing_and_discard_drops_the_resul
             assert_eq!(current(&ui).service_time_sync.battlenet, Some(saved_clock));
             assert_eq!(ui.app.runtime.sync_requests, 0);
             assert_eq!(attempts.load(Ordering::SeqCst), 2);
-            assert_eq!(cleanups.load(Ordering::SeqCst), 2);
+            assert_eq!(cleanups.load(Ordering::SeqCst), failed_cleanups + 1);
         }
         assert_eq!(requests.get(), usize::from(email));
     }

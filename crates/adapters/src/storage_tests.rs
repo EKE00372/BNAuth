@@ -348,8 +348,12 @@ fn failed_save_reports_retained_cleanup_until_retry_without_committing() {
     assert_primary_is_read_only(&dir.vault());
     assert_eq!(find_remnants(&dir.0).unwrap().len(), 1);
     assert!(repo.commit(&candidate).unwrap_err().contains("清理暫存檔"));
-    let residue = dir.0.join(repo.cleanup_pending[0].path.file_name().unwrap());
-    let cleanup_notice = ErrorCode::FileInUse.manual_delete(residue.display()).to_string();
+    let residue = dir
+        .0
+        .join(repo.cleanup_pending[0].path.file_name().unwrap());
+    let cleanup_notice = ErrorCode::FileInUse
+        .manual_delete(residue.display())
+        .to_string();
     assert_eq!(repo.retry_cleanup().unwrap_err(), cleanup_notice);
     repo.fault = None;
     let blocker = OpenOptions::new()
@@ -519,7 +523,10 @@ fn native_files_with_null_or_missing_secrets_are_rejected_and_preserved() {
             }
             let bytes = serde_json::to_vec_pretty(&json).unwrap();
             fs::write(path, &bytes).unwrap();
-            assert_eq!(read(path).unwrap_err(), ErrorCode::CorruptFile.notice().to_string());
+            assert_eq!(
+                read(path).unwrap_err(),
+                ErrorCode::CorruptFile.notice().to_string()
+            );
             if path == &primary {
                 let error = Repository::open(primary.clone()).err().unwrap();
                 assert_eq!(error, ErrorCode::CorruptFile.notice().to_string());
@@ -639,30 +646,51 @@ fn cross_process_global_mutex_rejects_second_writer() {
 }
 
 #[test]
-fn cleanup_retry_keeps_an_externally_modified_residue_and_blocks() {
-    let dir = TestDirectory::new();
-    let (mut repo, _) = Repository::open(dir.vault()).unwrap();
-    let original = repo.commit(&empty()).unwrap().snapshot;
-    repo.fault = Some(Fault::PartialWriteAndCleanup);
-    assert!(repo.commit(&original).is_err());
-    let residue = repo.cleanup_pending[0].path.clone();
-    fs::write(&residue, b"external replacement during pending cleanup").unwrap();
-    repo.fault = None;
-    let error = repo.retry_cleanup().unwrap_err();
-    assert!(error.contains("外部修改"));
-    assert!(repo.blocked);
-    assert_eq!(
-        fs::read(&residue).unwrap(),
-        b"external replacement during pending cleanup"
-    );
-    repo.assert_acknowledged(&original);
-    assert_eq!(native::read(&dir.vault()).unwrap().0, original);
-    assert!(repo.commit(&original).is_err());
-    assert!(repo.retry_cleanup().is_err());
-    assert_eq!(
-        fs::read(residue).unwrap(),
-        b"external replacement during pending cleanup"
-    );
+fn cleanup_retry_requires_manual_removal_of_changed_or_unverifiable_residue() {
+    for unverifiable_identity in [false, true] {
+        let dir = TestDirectory::new();
+        let (mut repo, _) = Repository::open(dir.vault()).unwrap();
+        let original = repo.commit(&empty()).unwrap().snapshot;
+        let mut candidate = original.clone();
+        add_test_group(&mut candidate, "保存變更");
+        repo.fault = Some(Fault::PartialWriteAndCleanup);
+        assert!(repo.commit(&candidate).is_err());
+        let residue = repo.cleanup_pending[0].path.clone();
+        let external_link = dir.0.join("external-cleanup-copy.bin");
+        if unverifiable_identity {
+            // A hard link makes the ordinary-file identity check reject the stamp.
+            fs::hard_link(&residue, &external_link).unwrap();
+        } else {
+            fs::write(&residue, b"external replacement during pending cleanup").unwrap();
+        }
+        let retained_bytes = fs::read(&residue).unwrap();
+        let displayed_residue = dir.0.join(residue.file_name().unwrap());
+        let manual_delete = ErrorCode::DeleteFailed
+            .manual_delete(displayed_residue.display())
+            .to_string();
+        repo.fault = None;
+        for _ in 0..2 {
+            assert_eq!(repo.retry_cleanup().unwrap_err(), manual_delete);
+            assert!(!repo.is_blocked());
+            assert!(repo.cleanup_required());
+            assert_eq!(fs::read(&residue).unwrap(), retained_bytes);
+        }
+        repo.assert_acknowledged(&original);
+        assert_eq!(native::read(&dir.vault()).unwrap().0, original);
+        assert!(repo.commit(&candidate).is_err());
+
+        fs::remove_file(&residue).unwrap();
+        repo.retry_cleanup().unwrap();
+        assert!(!repo.cleanup_required());
+        assert!(!repo.is_blocked());
+        assert_eq!(native::read(&dir.vault()).unwrap().0, original);
+        let saved = repo.commit(&candidate).unwrap().snapshot;
+        candidate.revision += 1;
+        assert_eq!(saved, candidate);
+        if unverifiable_identity {
+            assert_eq!(fs::read(external_link).unwrap(), retained_bytes);
+        }
+    }
 }
 
 #[test]
@@ -670,17 +698,35 @@ fn cleanup_retry_rejects_a_different_file_even_with_identical_bytes() {
     let dir = TestDirectory::new();
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
     let original = repo.commit(&empty()).unwrap().snapshot;
+    let mut candidate = original.clone();
+    add_test_group(&mut candidate, "保存變更");
     repo.fault = Some(Fault::PartialWriteAndCleanup);
-    assert!(repo.commit(&original).is_err());
+    assert!(repo.commit(&candidate).is_err());
     let residue = repo.cleanup_pending[0].path.clone();
     let bytes = fs::read(&residue).unwrap();
     // Keep the original inode alive so its file ID cannot be immediately reused.
-    fs::rename(&residue, dir.0.join("externally-moved-original.bin")).unwrap();
+    let moved = dir.0.join("externally-moved-original.bin");
+    fs::rename(&residue, &moved).unwrap();
     fs::write(&residue, &bytes).unwrap();
     repo.fault = None;
-    assert!(repo.retry_cleanup().unwrap_err().contains("外部修改"));
-    assert!(repo.blocked);
-    assert_eq!(fs::read(residue).unwrap(), bytes);
+    let displayed_residue = dir.0.join(residue.file_name().unwrap());
+    let manual_delete = ErrorCode::DeleteFailed
+        .manual_delete(displayed_residue.display())
+        .to_string();
+    for _ in 0..2 {
+        assert_eq!(repo.retry_cleanup().unwrap_err(), manual_delete);
+        assert!(!repo.is_blocked());
+        assert!(repo.cleanup_required());
+        assert_eq!(fs::read(&residue).unwrap(), bytes);
+    }
+    fs::remove_file(&residue).unwrap();
+    repo.retry_cleanup().unwrap();
+    assert!(!repo.cleanup_required());
+    assert!(!repo.is_blocked());
+    let saved = repo.commit(&candidate).unwrap().snapshot;
+    candidate.revision += 1;
+    assert_eq!(saved, candidate);
+    assert_eq!(fs::read(moved).unwrap(), bytes);
 }
 
 #[test]

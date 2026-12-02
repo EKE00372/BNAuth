@@ -428,6 +428,8 @@ impl PendingExport {
         let check_detail = |code: ErrorCode| {
             if code == ErrorCode::DiskFull {
                 code.notice()
+            } else if code == ErrorCode::DeleteFailed {
+                code.manual_delete(current_path().display())
             } else {
                 code.with_detail(format!("請檢查下列暫存檔：\n{}", current_path().display()))
             }

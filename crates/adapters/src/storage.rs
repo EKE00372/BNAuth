@@ -64,19 +64,19 @@ impl RollbackGuard {
 }
 struct CleanupFailure {
     code: ErrorCode,
-    changed: Option<String>,
+    unverified: bool,
 }
 impl CleanupFailure {
     fn retry(code: ErrorCode) -> Self {
         Self {
             code,
-            changed: None,
+            unverified: false,
         }
     }
-    fn changed(message: String) -> Self {
+    fn unverified() -> Self {
         Self {
             code: ErrorCode::DeleteFailed,
-            changed: Some(message),
+            unverified: true,
         }
     }
 }
@@ -153,7 +153,9 @@ fn open_primary(
         native::decode(bytes).map_err(|error| {
             if ErrorCode::GroupBackupSelected.matches_message(&error) {
                 ErrorCode::GroupBackupSelected
-                    .with_detail("這是分組備份。\n請先用完整設定檔開啟 BNAuth，再使用「匯入單組備份」。")
+                    .with_detail(
+                        "這是分組備份。\n請先用完整設定檔開啟 BNAuth，再使用「匯入單組備份」。",
+                    )
                     .to_string()
             } else {
                 error
@@ -186,17 +188,13 @@ fn read_stamp_locked(path: &Path) -> Result<Option<FileStamp>, String> {
 }
 
 fn delete_owned(owned: &OwnedFile, inject_failure: bool) -> Result<(), CleanupFailure> {
-    let Some(mut file) = platform::open_guarded_io(&owned.path, true).map_err(cleanup_io_error)? else {
+    let Some(mut file) = platform::open_guarded_io(&owned.path, true).map_err(cleanup_io_error)?
+    else {
         return Ok(());
     };
-    let actual = stamp_open(&mut file).map_err(|_| {
-        CleanupFailure::changed(format!("無法核對暫存檔。請保留檔案：{}", owned.path.display()))
-    })?;
+    let actual = stamp_open(&mut file).map_err(|_| CleanupFailure::unverified())?;
     if actual != owned.stamp {
-        return Err(CleanupFailure::changed(format!(
-            "暫存檔已被外部修改或替換，已保留在原位置，不會刪除：{}",
-            owned.path.display()
-        )));
+        return Err(CleanupFailure::unverified());
     }
     delete_verified(&file, inject_failure)
 }
@@ -348,11 +346,9 @@ impl Repository {
                 .to_string());
         }
         if !self.cleanup_pending.is_empty() {
-            return Err(
-                ErrorCode::DeleteFailed
-                    .with_detail("上次保存留下的暫存檔尚未移除，請先按「清理暫存檔」。")
-                    .to_string(),
-            );
+            return Err(ErrorCode::DeleteFailed
+                .with_detail("上次保存留下的暫存檔尚未移除，請先按「清理暫存檔」。")
+                .to_string());
         }
         self.primary_read_only = primary_is_read_only(self.primary_guard.as_ref())?;
         if self.is_read_only() {
@@ -545,9 +541,12 @@ impl Repository {
                 Ok(Some(stamp)) if stamp == old_stamp => rollback_verified = true,
                 Ok(None) => (),
                 result => {
-                    let code = result.as_ref().err().map_or(ErrorCode::WriteFailed, |error| {
-                        verification_error_code(error)
-                    });
+                    let code = result
+                        .as_ref()
+                        .err()
+                        .map_or(ErrorCode::WriteFailed, |error| {
+                            verification_error_code(error)
+                        });
                     return self.block_for_recovery(
                         &temp,
                         &rollback,
@@ -577,8 +576,11 @@ impl Repository {
                     owned,
                     rollback_handle.and_then(RollbackGuard::into_delete_handle),
                 )
-                && error.changed.is_some()
+                && error.unverified
             {
+                // A changed rollback after the commit point is different from
+                // an uncommitted residue: preserve the existing recovery block.
+                self.blocked = true;
                 let detail = self.retain_for_cleanup(owned, error);
                 Some(format!("資料已保存，但暫存檔已變動。\n詳細原因：{detail}"))
             } else {
@@ -620,23 +622,11 @@ impl Repository {
         }
         let pending = std::mem::take(&mut self.cleanup_pending);
         let mut failures = Vec::new();
-        let mut blocked_error = None;
         for owned in pending {
-            if self.blocked {
-                self.cleanup_pending.push(owned);
-                continue;
-            }
             if let Err(error) = self.remove_transaction_file(&owned, None) {
-                if error.changed.is_some() {
-                    blocked_error = Some(self.retain_for_cleanup(&owned, error));
-                } else {
-                    failures.push((error.code, owned.path.clone()));
-                    self.cleanup_pending.push(owned);
-                }
+                failures.push((error.code, owned.path.clone()));
+                self.cleanup_pending.push(owned);
             }
-        }
-        if let Some(error) = blocked_error {
-            return Err(error);
         }
         if failures.is_empty() {
             return Ok(());
@@ -673,7 +663,9 @@ impl Repository {
     fn check_primary_path(&self) -> Result<(), String> {
         self.check_current_directory()?;
         let matches = match (self.current, platform::open_guarded(&self.path, false)?) {
-            (Some(expected), Some(file)) => platform::file_identity(&file)? == expected.stamp.identity,
+            (Some(expected), Some(file)) => {
+                platform::file_identity(&file)? == expected.stamp.identity
+            }
             (None, None) => true,
             (None, Some(_)) => {
                 return Err("資料檔已由其他程式建立，已停止保存；請重新開啟 BNAuth。".into());
@@ -773,11 +765,11 @@ impl Repository {
         ))
     }
     fn retain_for_cleanup(&mut self, owned: &OwnedFile, error: CleanupFailure) -> String {
-        self.blocked |= error.changed.is_some();
         self.cleanup_pending.push(owned.clone());
-        match error.changed {
-            Some(detail) => error.code.with_detail(detail).to_string(),
-            None => error.code.notice().to_string(),
+        if error.unverified {
+            error.code.manual_delete(owned.path.display()).to_string()
+        } else {
+            error.code.notice().to_string()
         }
     }
     fn discard_uncommitted(
@@ -788,7 +780,12 @@ impl Repository {
     ) -> String {
         match self.cleanup(owned, verified_file) {
             Ok(()) => reason,
-            Err(error) if self.blocked && reason != ErrorCode::DiskFull.notice().to_string() => error,
+            Err(error)
+                if (self.blocked || ErrorCode::DeleteFailed.matches_message(&error))
+                    && reason != ErrorCode::DiskFull.notice().to_string() =>
+            {
+                error
+            }
             Err(_) => reason,
         }
     }
@@ -912,7 +909,9 @@ impl Repository {
     }
 }
 fn write_io_error(error: std::io::Error) -> String {
-    operation_io_error(&error, ErrorCode::WriteFailed).notice().to_string()
+    operation_io_error(&error, ErrorCode::WriteFailed)
+        .notice()
+        .to_string()
 }
 
 fn verification_error_code(error: &str) -> ErrorCode {
@@ -924,7 +923,9 @@ fn verification_error_code(error: &str) -> ErrorCode {
 }
 
 fn primary_io_error(error: std::io::Error) -> String {
-    operation_io_error(&error, ErrorCode::ReadFailed).notice().to_string()
+    operation_io_error(&error, ErrorCode::ReadFailed)
+        .notice()
+        .to_string()
 }
 
 fn cleanup_io_error(error: std::io::Error) -> CleanupFailure {
@@ -1033,7 +1034,9 @@ fn cleanup_failures(
     let messages: Vec<_> = grouped
         .into_iter()
         .map(|(code, paths)| match code {
-            ErrorCode::FileInUse => code.manual_delete(paths.join("\n")).to_string(),
+            ErrorCode::FileInUse | ErrorCode::DeleteFailed => {
+                code.manual_delete(paths.join("\n")).to_string()
+            }
             _ => code.notice().to_string(),
         })
         .collect();
@@ -1113,8 +1116,8 @@ mod platform {
     };
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-            WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Storage::FileSystem::*,
         System::{
@@ -1267,7 +1270,10 @@ mod platform {
         open_guarded_io(path, delete).map_err(primary_io_error)
     }
     pub(super) fn open_guarded_io(path: &Path, delete: bool) -> std::io::Result<Option<File>> {
-        open_guarded_wide(&wide(path.as_os_str()).map_err(std::io::Error::other)?, delete)
+        open_guarded_wide(
+            &wide(path.as_os_str()).map_err(std::io::Error::other)?,
+            delete,
+        )
     }
     fn open_guarded_wide(path: &[u16], delete: bool) -> std::io::Result<Option<File>> {
         let handle = unsafe {
