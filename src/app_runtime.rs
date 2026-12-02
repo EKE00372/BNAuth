@@ -525,6 +525,7 @@ impl BnAuthApp {
                 Event::Loaded | Event::Committed { .. } => {
                     let loaded = matches!(event, Event::Loaded);
                     let clock_commit = !loaded
+                        && !runtime.pending_full_restore
                         && runtime.clock_save_inflight.is_some()
                         && !runtime.pending_clock_merge;
                     load_clock |= loaded;
@@ -646,14 +647,14 @@ impl BnAuthApp {
                         calibrate_if_needed,
                     } = event
                     {
-                        let merge_clock = std::mem::take(&mut runtime.pending_clock_merge);
+                        runtime.pending_clock_merge = false;
                         if std::mem::take(&mut runtime.pending_full_restore) {
                             self.group = 0;
                             self.tab_reveal = Some(0);
                             self.query.clear();
                             self.selected.clear();
                             load_clock = true;
-                            preserve_manual_clock = merge_clock;
+                            preserve_manual_clock = true;
                             retained_notice = Some("已還原完整資料庫".into());
                         }
                         match runtime.pending_import.take() {

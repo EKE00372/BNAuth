@@ -120,7 +120,11 @@ impl BnAuthApp {
         ui.label("選擇完整的 .bnauth 備份檔案，匯入全部分組名稱、驗證器資料及排序。");
         ui.colored_label(RED, "完整還原會取代目前資料庫。");
         if !ErrorCode::GroupBackupSelected.matches_message(&form.error) {
-            ui.label(ErrorCode::GroupBackupSelected.default_detail().unwrap_or_default());
+            ui.label(
+                ErrorCode::GroupBackupSelected
+                    .default_detail()
+                    .unwrap_or_default(),
+            );
         }
         ui.add_space(8.0);
         let busy = self.runtime.full_restore_rx.is_some();
@@ -187,12 +191,12 @@ impl BnAuthApp {
                     form.error = "資料庫已變更，請重新選擇備份並預覽。".into();
                 } else {
                     self.observe_shared_clock(ClockObservation::now());
-                    let invalid_backup_clock = crate::runtime::RuntimeState::unusable_backup_clock(
-                        preview.candidate.service_time_sync.battlenet.as_ref(),
-                    );
-                    let replacement_clock = invalid_backup_clock
-                        .then(|| self.runtime.clock.last_success().cloned())
-                        .flatten();
+                    let replacement_clock = self
+                        .runtime
+                        .restore_clock_override(
+                            preview.candidate.service_time_sync.battlenet.as_ref(),
+                        )
+                        .map(|battlenet| bnauth_core::ServiceTimeSync { battlenet });
                     let submitted = self.runtime.app.restore_from_preview(|| {
                         let mut candidate = form
                             .loaded
@@ -200,20 +204,20 @@ impl BnAuthApp {
                             .expect("confirmed restore preview")
                             .preview
                             .candidate;
-                        if invalid_backup_clock {
-                            candidate
-                                .service_time_sync
-                                .battlenet
-                                .clone_from(&replacement_clock);
+                        if let Some(clock) = &replacement_clock {
+                            candidate.service_time_sync.clone_from(clock);
                         }
                         candidate
                     });
                     if form.loaded.is_none() {
                         self.runtime.pending_full_restore = true;
-                        self.runtime.pending_clock_merge = invalid_backup_clock;
-                        self.runtime.clock_save_manual =
-                            replacement_clock.is_some() && self.runtime.pending_clock_manual;
-                        self.runtime.clock_save_inflight = replacement_clock;
+                        self.runtime.pending_clock_merge = replacement_clock.is_some();
+                        self.runtime.clock_save_manual = replacement_clock
+                            .as_ref()
+                            .is_some_and(|clock| clock.battlenet.is_some())
+                            && self.runtime.pending_clock_manual;
+                        self.runtime.clock_save_inflight =
+                            replacement_clock.and_then(|clock| clock.battlenet);
                         if let Err(error) = submitted {
                             self.runtime.app.error = Some(error);
                         }

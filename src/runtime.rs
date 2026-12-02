@@ -441,14 +441,19 @@ impl RuntimeState {
             self.save_after_cleanup = true;
             return Ok(());
         }
-        let invalid_backup =
-            self.pending_full_restore && Self::unusable_backup_clock(self.app.pending_time_sync());
-        let merge_clock = self.pending_clock_merge || invalid_backup;
-        let clock_only =
-            !merge_clock && !self.pending_full_restore && self.clock_save_inflight.is_some();
-        let record = if self.pending_full_restore && merge_clock {
-            self.clock.last_success().cloned()
-        } else if clock_only || merge_clock {
+        if self.pending_full_restore {
+            let Some(record) = self.restore_clock_override(self.app.pending_time_sync()) else {
+                return self.app.retry();
+            };
+            self.app.retry_with_clock(record.clone())?;
+            self.pending_clock_merge = true;
+            self.clock_save_manual = record.is_some() && self.pending_clock_manual;
+            self.clock_save_inflight = record;
+            return Ok(());
+        }
+        let merge_clock = self.pending_clock_merge;
+        let clock_only = !merge_clock && self.clock_save_inflight.is_some();
+        let record = if clock_only || merge_clock {
             self.pending_clock_record.clone()
         } else {
             None
@@ -465,7 +470,7 @@ impl RuntimeState {
             self.clear_pending_clock_save();
             return Ok(());
         }
-        if !clock_only && record.is_none() && !invalid_backup {
+        if !clock_only && record.is_none() {
             return self.app.retry();
         }
 
@@ -487,6 +492,22 @@ impl RuntimeState {
         record.is_some_and(|record| {
             bnauth_core::clock::saved_time_ms(record, bnauth_core::now_ms()).is_none()
         })
+    }
+
+    /// Preserve the backup clock unless a completed manual sample takes priority
+    /// or the backup offset cannot be applied to the current local time.
+    /// The outer option distinguishes keeping the backup from clearing its clock.
+    pub(crate) fn restore_clock_override(
+        &self,
+        backup: Option<&TimeSyncRecord>,
+    ) -> Option<Option<TimeSyncRecord>> {
+        if self.pending_clock_manual && self.pending_clock_record.is_some() {
+            Some(self.pending_clock_record.clone())
+        } else if Self::unusable_backup_clock(backup) {
+            Some(self.clock.last_success().cloned())
+        } else {
+            None
+        }
     }
 
     pub fn file_job_in_progress(&self) -> bool {

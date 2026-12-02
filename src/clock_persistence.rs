@@ -119,8 +119,9 @@ impl BnAuthApp {
     }
 
     pub(super) fn discard_unsaved_changes(&mut self) {
-        let clock_write =
-            !self.runtime.pending_clock_merge && self.runtime.clock_save_inflight.is_some();
+        let clock_write = !self.runtime.pending_full_restore
+            && !self.runtime.pending_clock_merge
+            && self.runtime.clock_save_inflight.is_some();
         if !clock_write {
             self.observe_shared_clock(ClockObservation::now());
         }
