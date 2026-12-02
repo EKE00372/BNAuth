@@ -86,7 +86,7 @@ impl BnAuthApp {
             || !runtime.app.repository_state.allows_writes()
             || runtime.file_job_in_progress()
             || if runtime.close_requested {
-                runtime.recovery.in_progress()
+                runtime.recovery.in_progress() || runtime.create_bind.in_progress()
             } else {
                 self.dialog.is_some()
             }

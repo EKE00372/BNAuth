@@ -22,6 +22,9 @@ mod material_input_tests;
 #[path = "email_recovery_tests.rs"]
 mod email_recovery_tests;
 
+#[path = "create_bind_ui_tests.rs"]
+mod create_bind_ui_tests;
+
 #[path = "xml_export_ui_tests.rs"]
 mod xml_export_ui_tests;
 

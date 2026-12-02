@@ -8,6 +8,8 @@ mod delete_confirmation;
 use delete_confirmation::DeleteConfirmation;
 #[path = "clock_persistence.rs"]
 mod clock_persistence;
+#[path = "create_bind.rs"]
+pub(crate) mod create_bind;
 #[path = "email_recovery.rs"]
 pub(crate) mod email_recovery;
 #[path = "file_export.rs"]
@@ -91,6 +93,9 @@ enum DialogEditor {
     RecoveryCode,
     RecoveryName,
     RecoveryDescription,
+    CreateBindUrl,
+    CreateBindName,
+    CreateBindDescription,
     EditName,
     EditDescription,
     NewGroupName,
@@ -112,6 +117,7 @@ impl DialogEditor {
 enum Dialog {
     Import(Box<crate::runtime::ImportForm>),
     EmailRecovery(Box<email_recovery::Form>),
+    CreateBind(Box<create_bind::Form>),
     GroupImport(Box<crate::runtime::GroupImportForm>),
     FullRestore(Box<full_restore::RestoreForm>),
     Edit {
@@ -153,6 +159,7 @@ impl Dialog {
                 RecoveryName,
                 RecoveryDescription,
             ],
+            Self::CreateBind(_) => &[CreateBindUrl, CreateBindName, CreateBindDescription],
             Self::Edit { .. } => &[EditName, EditDescription],
             Self::Groups { .. } => &[NewGroupName, GroupRename],
             Self::Details { .. }
@@ -680,7 +687,8 @@ impl BnAuthApp {
         self.projection.ids.clone()
     }
     fn open_dialog(&mut self, ctx: &egui::Context, dialog: Dialog) {
-        if !self.runtime.app.repository_state.allows_writes() && dialog.requires_writable_settings() {
+        if !self.runtime.app.repository_state.allows_writes() && dialog.requires_writable_settings()
+        {
             return;
         }
         self.cancel_drag();
@@ -1755,6 +1763,10 @@ impl BnAuthApp {
                                     self.open_email_recovery(ui.ctx());
                                     ui.close();
                                 }
+                                if ui.button(create_bind::TITLE).clicked() {
+                                    self.open_create_bind(ui.ctx());
+                                    ui.close();
+                                }
                             });
                     }
                 });
@@ -1764,7 +1776,10 @@ impl BnAuthApp {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
-        if !self.runtime.app.repository_state.allows_writes() && dialog.requires_writable_settings() {
+        if !self.runtime.app.repository_state.allows_writes()
+            && dialog.requires_writable_settings()
+            && !matches!(dialog, Dialog::CreateBind(_))
+        {
             dialog.clear_editors(ctx);
             return;
         }
@@ -1773,6 +1788,7 @@ impl BnAuthApp {
         let (title, close_label) = match &dialog {
             Dialog::Import(_) => ("匯入驗證器", "取消恢復"),
             Dialog::EmailRecovery(_) => (email_recovery::TITLE, "取消恢復"),
+            Dialog::CreateBind(_) => (create_bind::TITLE, "關閉建立並綁定"),
             Dialog::GroupImport(_) => (group_import::TITLE, "關閉分組匯入"),
             Dialog::FullRestore(_) => (full_restore::TITLE, "關閉完整還原"),
             Dialog::Edit { .. } => (EDIT_ENTRY_TITLE, "關閉編輯"),
@@ -1808,7 +1824,9 @@ impl BnAuthApp {
                             && (!matches!(dialog, Dialog::GroupImport(_))
                                 || self.runtime.group_import_rx.is_none())
                             && (!matches!(dialog, Dialog::FullRestore(_))
-                                || self.runtime.full_restore_rx.is_none()),
+                                || self.runtime.full_restore_rx.is_none())
+                            && (!matches!(dialog, Dialog::CreateBind(_))
+                                || !self.runtime.create_bind.waiting()),
                         |ui| ui.add_sized([28.0, 28.0], egui::Button::new("×")),
                     )
                     .inner
@@ -1832,6 +1850,7 @@ impl BnAuthApp {
                         keep = self.import_dialog(ui, form);
                     }
                     Dialog::EmailRecovery(form) => keep = self.email_recovery_dialog(ui, form),
+                    Dialog::CreateBind(form) => keep = self.create_bind_dialog(ui, form),
                     Dialog::Export(form) => self.file_export_dialog(ui, form),
                     Dialog::GroupImport(form) => keep = self.group_import_dialog(ui, form),
                     Dialog::FullRestore(form) => keep = self.full_restore_dialog(ui, form),
@@ -1852,7 +1871,8 @@ impl BnAuthApp {
                             ui.colored_label(RED, error.as_str());
                         }
                         ui.add_space(12.0);
-                        let (apply, _) = app_runtime::ActionButtons::Apply.show_row(ui, true, |_| {});
+                        let (apply, _) =
+                            app_runtime::ActionButtons::Apply.show_row(ui, true, |_| {});
                         if apply {
                             match self.save_entry_edit(*id, name, description) {
                                 Ok(()) => keep = false,
@@ -2225,10 +2245,14 @@ impl BnAuthApp {
         if keep && close_requested {
             // Only the explicit close button dismisses a dialog. Backdrop clicks
             // and Escape must never discard an import draft or its preview.
-            if matches!(dialog, Dialog::EmailRecovery(_)) {
-                self.runtime.recovery.cancel_draft();
+            if let Dialog::CreateBind(form) = &mut dialog {
+                keep = !self.request_close_create_bind(form);
+            } else {
+                if matches!(dialog, Dialog::EmailRecovery(_)) {
+                    self.runtime.recovery.cancel_draft();
+                }
+                keep = false;
             }
-            keep = false;
         }
         if keep {
             self.dialog = Some(dialog);
@@ -2353,8 +2377,10 @@ impl BnAuthApp {
                     .show(ui, |ui| {
                         ui.set_max_width((ctx.content_rect().width() - 50.0).max(160.0));
                         ui.add(
-                            egui::Label::new(egui::RichText::new(message).color(ON_ACCENT).size(12.0))
-                                .halign(egui::Align::Center),
+                            egui::Label::new(
+                                egui::RichText::new(message).color(ON_ACCENT).size(12.0),
+                            )
+                            .halign(egui::Align::Center),
                         );
                     });
             });

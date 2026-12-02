@@ -1,16 +1,15 @@
 //! One user-requested restore of an existing Battle.net authenticator.
 
+#[cfg(test)]
+use crate::battle_net::MAX_JSON_DEPTH;
+use crate::battle_net::{self, MAX_BODY, connection_failure, json_depth_is_bounded};
 use bnauth_core::{ErrorCode, Secret};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 use std::time::Instant;
 use zeroize::Zeroizing;
 
 const RESTORE_URL: &str =
     "https://authenticator-rest-api.bnet-identity.blizzard.net/v2/authenticator/device";
-const MAX_BODY: usize = 1024 * 1024;
-const MAX_HEADERS: usize = 16 * 1024;
-const MAX_JSON_DEPTH: usize = 16;
 const ACCOUNT_SETUP: &str = "Battle.net 要求完成帳號設定。請前往官方 App 處理後再恢復。";
 
 #[derive(Serialize)]
@@ -41,15 +40,7 @@ pub fn recover_existing(
 ) -> Result<Secret, String> {
     check_active(deadline, &cancelled)?;
     let request_body = request_body(email, serial, restore_code)?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .proxy(None)
-        .max_idle_connections(0)
-        .max_response_header_size(MAX_HEADERS)
-        .build()
-        .into();
+    let agent = battle_net::agent();
     let timeout = deadline
         .checked_duration_since(Instant::now())
         .filter(|duration| !duration.is_zero())
@@ -91,32 +82,7 @@ fn read_reply(
     deadline: Instant,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Secret, String> {
-    let (capacity, read_limit) = match body.content_length() {
-        Some(length) if length > MAX_BODY as u64 => return Err(connection_failure()),
-        Some(length) => (length as usize, length as usize),
-        None => (1024, MAX_BODY + 1),
-    };
-    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
-    let mut reader = body.as_reader();
-    loop {
-        check_active(deadline, cancelled)?;
-        let remaining = (bytes.capacity().min(read_limit) - bytes.len()).min(8192);
-        let read = reader
-            .by_ref()
-            .take(remaining as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|_| connection_failure())?;
-        if read < remaining || bytes.len() == read_limit {
-            break;
-        }
-        if bytes.len() < bytes.capacity() {
-            continue;
-        }
-        // A streamed reply has no declared size. Wipe its old buffer when growing it.
-        let mut larger = Zeroizing::new(Vec::with_capacity((bytes.len() * 2 + 1).min(read_limit)));
-        larger.extend_from_slice(&bytes);
-        bytes = larger;
-    }
+    let bytes = battle_net::read_body(body, || check_active(deadline, cancelled))?;
     check_active(deadline, cancelled)?;
     parse_reply(&bytes)
 }
@@ -136,15 +102,12 @@ fn request_body(
     Ok(body)
 }
 
-fn connection_failure() -> String {
-    ErrorCode::retry_connection().to_string()
-}
-
 fn parse_reply(bytes: &[u8]) -> Result<Secret, String> {
     if bytes.len() > MAX_BODY || !json_depth_is_bounded(bytes) {
         return Err(connection_failure());
     }
-    let reply: RestoreReply<'_> = serde_json::from_slice(bytes).map_err(|_| connection_failure())?;
+    let reply: RestoreReply<'_> =
+        serde_json::from_slice(bytes).map_err(|_| connection_failure())?;
     let encoded = reply.device_secret.filter(|text| !text.is_empty());
     let encoded = encoded.ok_or_else(|| {
         if reply.require_healup {
@@ -154,38 +117,6 @@ fn parse_reply(bytes: &[u8]) -> Result<Secret, String> {
         }
     })?;
     Secret::from_hex(encoded).map_err(|_| connection_failure())
-}
-
-// Enforce the depth cap even in ignored fields. Serde handles JSON syntax;
-// this pass only counts nesting outside string literals.
-fn json_depth_is_bounded(bytes: &[u8]) -> bool {
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    for &byte in bytes {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                quoted = false;
-            }
-        } else {
-            match byte {
-                b'"' => quoted = true,
-                b'{' | b'[' => {
-                    depth += 1;
-                    if depth > MAX_JSON_DEPTH {
-                        return false;
-                    }
-                }
-                b'}' | b']' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-    }
-    true
 }
 
 #[cfg(test)]

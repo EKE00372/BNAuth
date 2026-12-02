@@ -2,6 +2,7 @@
 /AGENTS.md
 /.Doc/
 /.self/
+/previews/
 
 # Build caches, tools and distribution output
 /.build/

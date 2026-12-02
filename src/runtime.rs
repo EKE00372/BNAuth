@@ -326,6 +326,7 @@ pub enum ListEdit {
 pub enum PendingImport {
     FromKey,
     FromEmail,
+    Created,
     Group,
 }
 
@@ -374,6 +375,7 @@ pub struct RuntimeState {
     pub ui_ctx: Context,
     pub app: Application,
     pub recovery: crate::app::email_recovery::Recovery,
+    pub create_bind: crate::app::create_bind::Creation,
     pub path: PathBuf,
     pub clock: RuntimeClock,
     pub frame_time: i64,
@@ -497,6 +499,7 @@ impl RuntimeState {
         self.app.saving
             || self.app.cleaning
             || self.recovery.in_progress()
+            || self.create_bind.in_progress()
             || self.file_job_in_progress()
             || (self.pending_clock_record.is_some() && self.app.repository_state.allows_writes())
             || self.app.has_pending()
@@ -525,6 +528,7 @@ impl RuntimeState {
             ui_ctx,
             app,
             recovery: crate::app::email_recovery::Recovery::default(),
+            create_bind: crate::app::create_bind::Creation::default(),
             path,
             clock: RuntimeClock::new(),
             frame_time: bnauth_core::now_ms(),

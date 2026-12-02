@@ -48,6 +48,7 @@ pub fn runtime(vault: bnauth_core::VaultSnapshot, frame_time: i64) -> crate::run
         ui_ctx: Default::default(),
         app,
         recovery: Default::default(),
+        create_bind: Default::default(),
         path: Default::default(),
         clock: bnauth_core::clock::RuntimeClock::new(),
         frame_time,

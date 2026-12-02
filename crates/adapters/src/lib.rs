@@ -4,6 +4,8 @@ pub mod storage;
 
 pub use storage::{CommitOutcome, Repository};
 
+mod battle_net;
+pub mod create_bind;
 pub mod email_recovery;
 pub mod export_file;
 pub mod time_sync;

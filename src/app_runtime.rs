@@ -42,11 +42,27 @@ fn show_file_error(
     description: &str,
     detail: Option<&str>,
     warning: Option<&str>,
+    discard_notice: Option<&str>,
+    manual_backup: Option<&bnauth_core::Authenticator>,
     buttons: ActionButtons,
     action_enabled: bool,
 ) -> (bool, bool) {
     ui.heading(description);
     show_error_detail(ui, detail, warning);
+    if let Some(notice) = discard_notice {
+        ui.colored_label(RED, notice);
+    }
+    if let Some(authenticator) = manual_backup {
+        // Keep the final actions reachable even with long error paths in the
+        // minimum window. The credential values themselves remain selectable.
+        let maximum = (ui.available_height() - ui.spacing().interact_size.y * 2.0).max(1.0);
+        egui::ScrollArea::vertical()
+            .id_salt("created_manual_backup")
+            .max_height(maximum)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| create_bind::show_manual_backup(ui, authenticator));
+    }
     buttons.show_row(ui, action_enabled, |_| {})
 }
 
@@ -108,6 +124,7 @@ pub(super) enum ActionButtons {
     Setup,
     Confirm,
     Retry,
+    Abandon,
 }
 
 impl ActionButtons {
@@ -124,6 +141,7 @@ impl ActionButtons {
             Self::Setup => ("建立", Some("從備份還原")),
             Self::Confirm => ("確認", Some("取消")),
             Self::Retry => ("重試", Some("放棄")),
+            Self::Abandon => ("放棄", Some("返回")),
         };
         let gap = ui.spacing().item_spacing.x;
         let style: egui::widget_style::ButtonStyle =
@@ -171,7 +189,7 @@ impl ActionButtons {
                 };
                 let secondary =
                     |ui: &mut egui::Ui| other.is_some_and(|label| ui.button(label).clicked());
-                if matches!(self, Self::Confirm) {
+                if matches!(self, Self::Confirm | Self::Abandon) {
                     let cancel = secondary(ui);
                     (primary(ui), cancel)
                 } else {
@@ -638,8 +656,14 @@ impl BnAuthApp {
                             preserve_manual_clock = merge_clock;
                             retained_notice = Some("已還原完整資料庫".into());
                         }
-                        if let Some(PendingImport::FromEmail) = runtime.pending_import.take() {
-                            notice = Some("已保存恢復的驗證器".into());
+                        match runtime.pending_import.take() {
+                            Some(PendingImport::FromEmail) => {
+                                notice = Some("已保存恢復的驗證器".into());
+                            }
+                            Some(PendingImport::Created) => {
+                                notice = Some("已保存建立並綁定的驗證器".into());
+                            }
+                            _ => {}
                         }
                         if let Some(warning) = &runtime.app.warning
                             && (!clock_commit || runtime.clock_save_manual)
@@ -760,6 +784,7 @@ impl BnAuthApp {
         // Export with the acknowledged records and the clock checked in this poll.
         self.poll_file_export(ctx);
         storage_completed |= self.poll_email_recovery();
+        storage_completed |= self.poll_create_bind(ctx);
         if sync_after_commit {
             self.begin_time_sync_for(false);
         }
@@ -845,6 +870,8 @@ impl BnAuthApp {
                         description,
                         detail,
                         None,
+                        None,
+                        None,
                         ActionButtons::Single("重新讀取"),
                         true,
                     )
@@ -891,7 +918,11 @@ impl BnAuthApp {
             }
             if !pending && runtime.app.warning.is_some() {
                 ui.heading("資料已保存");
-                show_error_detail(ui, runtime.app.error.as_deref(), runtime.app.warning.as_deref());
+                show_error_detail(
+                    ui,
+                    runtime.app.error.as_deref(),
+                    runtime.app.warning.as_deref(),
+                );
                 if ui.button("繼續").clicked() {
                     runtime.app.warning = None;
                 }
@@ -907,11 +938,18 @@ impl BnAuthApp {
                     !state.blocked
                         || !error.is_some_and(|error| ErrorCode::WriteFailed.matches_message(error))
                 });
+                let manual_backup = matches!(runtime.pending_import, Some(PendingImport::Created))
+                    .then(|| runtime.app.pending_snapshot())
+                    .flatten()
+                    .and_then(|snapshot| snapshot.authenticators.last());
                 (retry, discard) = show_file_error(
                     ui,
                     description,
                     detail,
                     runtime.app.warning.as_deref(),
+                    (pending && matches!(runtime.pending_import, Some(PendingImport::Created)))
+                        .then_some(create_bind::DISCARD_NOTICE),
+                    manual_backup,
                     ActionButtons::Retry,
                     !state.blocked,
                 );
