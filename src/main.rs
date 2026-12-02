@@ -10,11 +10,20 @@ mod test_support;
 mod window_chrome;
 use eframe::egui;
 
+static APP_ICON: std::sync::LazyLock<std::sync::Arc<egui::IconData>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(
+            eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/BNAuth-256.png"))
+                .expect("the bundled BNAuth icon must be a valid PNG"),
+        )
+    });
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         centered: true,
         viewport: egui::ViewportBuilder::default()
             .with_title("BNAuth")
+            .with_icon(std::sync::Arc::clone(&APP_ICON))
             .with_decorations(false)
             .with_maximize_button(false)
             .with_inner_size([

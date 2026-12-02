@@ -5,6 +5,7 @@ use eframe::egui::{
 };
 
 pub const TITLE_BAR_HEIGHT: f32 = 32.0;
+const APP_ICON_SIZE: f32 = 16.0;
 const BUTTON_WIDTH: f32 = 44.0;
 const BORDER: f32 = 5.0;
 const BACKGROUND: Color32 = Color32::from_rgb(32, 32, 32);
@@ -13,6 +14,7 @@ const ACCENT: Color32 = Color32::from_rgb(71, 168, 245);
 
 #[derive(Default)]
 pub struct WindowChrome {
+    app_icon: Option<egui::TextureHandle>,
     pinned: bool,
     restore_requested: bool,
     last_pixels_per_point: Option<f32>,
@@ -53,6 +55,20 @@ impl WindowChrome {
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> std::sync::Arc<egui::Galley> {
         let ctx = ui.ctx().clone();
+        let app_icon = self
+            .app_icon
+            .get_or_insert_with(|| {
+                let icon = &*crate::APP_ICON;
+                ctx.load_texture(
+                    "BNAuth title icon",
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [icon.width as usize, icon.height as usize],
+                        &icon.rgba,
+                    ),
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+            .id();
         let primary_press = ctx.input(|input| {
             if input.pointer.button_pressed(egui::PointerButton::Primary) {
                 self.primary_origin = None;
@@ -118,8 +134,18 @@ impl WindowChrome {
                 if self.native_drag_started(ui, &drag, primary_press) {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
-                let text_rect = Align2::LEFT_CENTER.anchor_size(
+                let icon_rect = Align2::LEFT_CENTER.anchor_size(
                     Pos2::new(title.left() + 12.0, title.center().y),
+                    Vec2::splat(APP_ICON_SIZE),
+                );
+                ui.painter().image(
+                    app_icon,
+                    icon_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                let text_rect = Align2::LEFT_CENTER.anchor_size(
+                    Pos2::new(icon_rect.right() + 8.0, title.center().y),
                     title_text.size(),
                 );
                 ui.painter()
