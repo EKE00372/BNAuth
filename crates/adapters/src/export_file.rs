@@ -442,7 +442,7 @@ impl PendingExport {
         let check_detail = |code: ErrorCode| {
             if code == ErrorCode::DiskFull {
                 code.notice()
-            } else if code == ErrorCode::DeleteFailed {
+            } else if matches!(code, ErrorCode::FileInUse | ErrorCode::DeleteFailed) {
                 code.manual_delete(current_path().display())
             } else {
                 code.with_detail(format!("請檢查下列暫存檔：\n{}", current_path().display()))
@@ -459,13 +459,7 @@ impl PendingExport {
         if self.identity.as_ref() != Some(&identity) {
             return Err(check_detail(ErrorCode::DeleteFailed));
         }
-        delete_export_file(&file).map_err(|error| {
-            let code = temp_cleanup_error(&error);
-            match code {
-                ErrorCode::FileInUse => code.manual_delete(current_path().display()),
-                _ => check_detail(code),
-            }
-        })
+        delete_export_file(&file).map_err(|error| check_detail(temp_cleanup_error(&error)))
     }
 }
 
