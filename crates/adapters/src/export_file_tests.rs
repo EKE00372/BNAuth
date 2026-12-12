@@ -51,7 +51,7 @@ fn verified_export_handle_blocks_replacement_and_stays_protected_through_install
     assert!(fs::remove_file(&path).is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
 
-    temporary.install(&destination).unwrap();
+    temporary.install(&destination, true).unwrap();
     temporary.verify(bytes).unwrap();
     assert!(!path.exists());
     assert_eq!(fs::read(&destination).unwrap(), bytes);
@@ -114,7 +114,7 @@ fn retargeting_the_selected_parent_cannot_replace_an_unselected_destination() {
     temporary.file_mut().sync_all().unwrap();
     temporary.verify(bytes).unwrap();
     retarget_junction(&directory, &alias, &unselected);
-    temporary.install(&alias.join(filename)).unwrap();
+    temporary.install(&alias.join(filename), true).unwrap();
     temporary.verify(bytes).unwrap();
     let installed = temporary.installed_path().unwrap();
     assert_eq!(
@@ -238,7 +238,9 @@ fn rooted_creation_and_primary_protection_use_the_bound_parent_after_alias_retar
     fs::write(&primary, b"protected primary").unwrap();
     let bound = ExportDirectory::open(&alias).unwrap();
     retarget_junction(&directory, &alias, &unselected);
-    let mut file = bound.create(std::ffi::OsStr::new("private.tmp")).unwrap();
+    let mut file = bound
+        .create(std::ffi::OsStr::new("private.tmp"), false)
+        .unwrap();
     file.write_all(b"sensitive export bytes").unwrap();
     file.sync_all().unwrap();
     assert!(selected.join("private.tmp").exists());
@@ -283,7 +285,7 @@ fn an_open_parent_cannot_be_renamed_and_replaced_until_installation_finishes() {
     temporary.verify(b"new export").unwrap();
     assert!(fs::rename(&selected, &moved).is_err());
     assert!(fs::create_dir(&selected).is_err());
-    temporary.install(&destination).unwrap();
+    temporary.install(&destination, true).unwrap();
     temporary.verify(b"new export").unwrap();
     drop(temporary);
     fs::rename(&selected, &moved).unwrap();

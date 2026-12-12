@@ -214,20 +214,48 @@ pub fn write_with_cleanup<B: AsRef<[u8]>>(
     }
     let name = format!(".BNAuth-export-{}.tmp", uuid::Uuid::new_v4());
     #[cfg(windows)]
-    let temporary = ExportTemporary::create_in(parent, std::ffi::OsStr::new(&name));
+    let target = parent
+        .open_guarded(
+            path.file_name()
+                .ok_or_else(|| write_error(invalid_filename()))?,
+            true,
+        )
+        .map_err(write_error)?;
+    #[cfg(windows)]
+    let copy_acl = target
+        .as_ref()
+        .map(has_persistent_acls)
+        .transpose()
+        .map_err(write_error)?
+        .unwrap_or(false);
+    #[cfg(windows)]
+    let temporary = ExportTemporary::create_in(parent, std::ffi::OsStr::new(&name), copy_acl);
     #[cfg(not(windows))]
     let temporary = ExportTemporary::create(&parent.join(name));
     let mut temporary = temporary.map_err(write_error)?;
     let result = (|| {
         let result = (|| {
             let file = temporary.file_mut();
+            #[cfg(windows)]
+            if let Some(source) = target.as_ref().filter(|_| copy_acl) {
+                copy_file_dacl(source, file)?;
+            }
             file.write_all(bytes)?;
             file.sync_all()?;
             temporary.verify(bytes)
         })();
         result.map_err(write_error)?;
         // On Windows, rename the already verified file through the same guarded handle.
-        temporary.install(path).map_err(write_error)?;
+        #[cfg(windows)]
+        let replace_existing = target.is_some();
+        // Windows requires closing the guarded destination just before the rename.
+        #[cfg(windows)]
+        drop(target);
+        #[cfg(not(windows))]
+        let replace_existing = true;
+        temporary
+            .install(path, replace_existing)
+            .map_err(write_error)?;
         // Resolving the selected path again could follow a retargeted junction.
         #[cfg(windows)]
         let installed = temporary.installed_path();
@@ -259,7 +287,11 @@ impl ExportTemporary {
         #[cfg(windows)]
         {
             let parent = ExportDirectory::open(path.parent().ok_or_else(invalid_filename)?)?;
-            Self::create_in(parent, path.file_name().ok_or_else(invalid_filename)?)
+            Self::create_in(
+                parent,
+                path.file_name().ok_or_else(invalid_filename)?,
+                false,
+            )
         }
         #[cfg(not(windows))]
         {
@@ -274,8 +306,12 @@ impl ExportTemporary {
     }
 
     #[cfg(windows)]
-    fn create_in(parent: ExportDirectory, name: &std::ffi::OsStr) -> std::io::Result<Self> {
-        let file = parent.create(name)?;
+    fn create_in(
+        parent: ExportDirectory,
+        name: &std::ffi::OsStr,
+        copy_acl: bool,
+    ) -> std::io::Result<Self> {
+        let file = parent.create(name, copy_acl)?;
         // Capture the file identity before writing to a removable drive.
         let residue = PendingExport {
             directory: parent.identity,
@@ -322,15 +358,16 @@ impl ExportTemporary {
         }
     }
 
-    fn install(&mut self, path: &Path) -> std::io::Result<()> {
+    fn install(&mut self, path: &Path, replace_existing: bool) -> std::io::Result<()> {
         #[cfg(windows)]
         self.parent.rename(
             self.file.as_ref().expect("temporary owns its file"),
             path,
-            true,
+            replace_existing,
         )?;
         #[cfg(not(windows))]
         {
+            let _ = replace_existing;
             drop(self.file.take());
             fs::rename(&self.path, path)?;
         }
@@ -343,6 +380,104 @@ impl ExportTemporary {
     fn installed_path(&self) -> std::io::Result<PathBuf> {
         path_from_handle(self.file.as_ref().expect("temporary owns its file"))
     }
+}
+
+#[cfg(windows)]
+fn has_persistent_acls(file: &File) -> std::io::Result<bool> {
+    use std::{os::windows::io::AsRawHandle, ptr};
+    use windows_sys::Win32::{
+        Storage::FileSystem::GetVolumeInformationByHandleW,
+        System::SystemServices::FILE_PERSISTENT_ACLS,
+    };
+    let mut flags = 0;
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut flags,
+            ptr::null_mut(),
+            0,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(flags & FILE_PERSISTENT_ACLS != 0)
+}
+
+#[cfg(windows)]
+fn copy_file_dacl(source: &File, output: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::ERROR_INSUFFICIENT_BUFFER,
+        Security::{
+            DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, GetSecurityDescriptorControl,
+            PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED,
+            SE_DACL_PROTECTED, SetKernelObjectSecurity, SetSecurityDescriptorControl,
+            UNPROTECTED_DACL_SECURITY_INFORMATION,
+        },
+    };
+    // The kernel returns a self-relative descriptor. Word storage keeps it aligned.
+    let mut descriptor = vec![0usize; 64];
+    loop {
+        let bytes = std::mem::size_of_val(descriptor.as_slice()) as u32;
+        let mut needed = 0;
+        if unsafe {
+            GetKernelObjectSecurity(
+                source.as_raw_handle(),
+                DACL_SECURITY_INFORMATION,
+                descriptor.as_mut_ptr().cast(),
+                bytes,
+                &mut needed,
+            )
+        } != 0
+        {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed <= bytes {
+            return Err(error);
+        }
+        descriptor.resize((needed as usize).div_ceil(std::mem::size_of::<usize>()), 0);
+    }
+    let descriptor_ptr = descriptor.as_mut_ptr().cast();
+    let mut control = 0;
+    let mut revision = 0;
+    if unsafe { GetSecurityDescriptorControl(descriptor_ptr, &mut control, &mut revision) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // When setting a descriptor, Windows requires the request bit to retain
+    // the source's automatic-inheritance flag, including on a protected DACL.
+    if control & SE_DACL_AUTO_INHERITED != 0
+        && unsafe {
+            SetSecurityDescriptorControl(
+                descriptor_ptr,
+                SE_DACL_AUTO_INHERIT_REQ,
+                SE_DACL_AUTO_INHERIT_REQ,
+            )
+        } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let protection = if control & SE_DACL_PROTECTED != 0 {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    if unsafe {
+        SetKernelObjectSecurity(
+            output.as_raw_handle(),
+            DACL_SECURITY_INFORMATION | protection,
+            descriptor_ptr,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -449,7 +584,7 @@ impl PendingExport {
             }
         };
         let Some(file) = parent
-            .open_existing(&self.name)
+            .open_guarded(&self.name, false)
             .map_err(|error| check_detail(operation_io_error(&error, ErrorCode::DeleteFailed)))?
         else {
             return Ok(());
@@ -651,34 +786,53 @@ impl ExportDirectory {
         Ok(self.identity == protected_parent.identity)
     }
 
-    fn create(&self, name: &std::ffi::OsStr) -> std::io::Result<File> {
+    fn create(&self, name: &std::ffi::OsStr, copy_acl: bool) -> std::io::Result<File> {
         use windows_sys::{
             Wdk::Storage::FileSystem::FILE_CREATE,
             Win32::{
                 Foundation::{GENERIC_READ, GENERIC_WRITE},
-                Storage::FileSystem::{DELETE, FILE_SHARE_READ, SYNCHRONIZE},
+                Storage::FileSystem::{DELETE, FILE_SHARE_READ, SYNCHRONIZE, WRITE_DAC},
             },
+        };
+        // An existing target may be more private than its directory. Keep other
+        // readers out from creation until its DACL is installed and the export closes.
+        let (acl_access, share) = if copy_acl {
+            (WRITE_DAC, 0)
+        } else {
+            (0, FILE_SHARE_READ)
         };
         self.open_relative(
             name,
-            GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE,
-            FILE_SHARE_READ,
+            GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE | acl_access,
+            share,
             FILE_CREATE,
         )
     }
 
-    fn open_existing(&self, name: &std::ffi::OsStr) -> std::io::Result<Option<File>> {
+    fn open_guarded(
+        &self,
+        name: &std::ffi::OsStr,
+        for_replacement: bool,
+    ) -> std::io::Result<Option<File>> {
         use windows_sys::{
             Wdk::Storage::FileSystem::FILE_OPEN,
             Win32::{
                 Foundation::ERROR_FILE_NOT_FOUND,
-                Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, SYNCHRONIZE},
+                Storage::FileSystem::{
+                    DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+                    SYNCHRONIZE,
+                },
             },
+        };
+        let (acl_access, share) = if for_replacement {
+            (READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE)
+        } else {
+            (0, FILE_SHARE_READ)
         };
         match self.open_relative(
             name,
-            FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
-            FILE_SHARE_READ,
+            FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE | acl_access,
+            share,
             FILE_OPEN,
         ) {
             Ok(file) => Ok(Some(file)),
