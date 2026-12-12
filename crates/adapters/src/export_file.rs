@@ -14,6 +14,8 @@ use std::{
 pub const GROUP_IMPORT_TITLE: &str = "匯入單組備份";
 pub const FULL_RESTORE_TITLE: &str = "還原完整備份";
 const PRIMARY_OVERWRITE_NOTICE: &str = "請勿覆蓋設定檔。";
+#[cfg(windows)]
+const LOCAL_EXPORT_NOTICE: &str = "僅支援匯出到本機磁碟，請重新選擇儲存位置。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -164,6 +166,24 @@ pub fn write_with_cleanup<B: AsRef<[u8]>>(
     {
         return Err(format!("匯出檔案的副檔名必須是 .{}。", format.extension()));
     }
+    let parent = path
+        .parent()
+        .ok_or_else(|| ErrorCode::WriteFailed.notice().to_string())?;
+    #[cfg(windows)]
+    let parent = {
+        use std::path::{Component, Prefix};
+        if matches!(
+            parent.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        ) {
+            return Err(LOCAL_EXPORT_NOTICE.into());
+        }
+        let directory = ExportDirectory::open(parent).map_err(write_error)?;
+        if directory.is_remote().map_err(write_error)? {
+            return Err(LOCAL_EXPORT_NOTICE.into());
+        }
+        directory
+    };
     if let Some(protected) = protected_path {
         let same_target = path.as_os_str().eq_ignore_ascii_case(protected.as_os_str())
             || fs::canonicalize(path).is_ok_and(|target| {
@@ -175,14 +195,8 @@ pub fn write_with_cleanup<B: AsRef<[u8]>>(
             return Err(PRIMARY_OVERWRITE_NOTICE.into());
         }
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| ErrorCode::WriteFailed.notice().to_string())?;
-    #[cfg(windows)]
-    let parent = ExportDirectory::open(parent).map_err(write_error)?;
-    // A junction can change between the initial path check and opening the
-    // destination directory. Check the directory actually bound by the handle
-    // before writing any sensitive bytes, rather than resolving the alias again.
+    // A junction can change during path resolution. Also check the directory
+    // actually bound by the handle before writing any sensitive bytes.
     #[cfg(windows)]
     if let Some(protected) = protected_path
         && parent.protects(path, protected).map_err(write_error)?
@@ -262,7 +276,7 @@ impl ExportTemporary {
     #[cfg(windows)]
     fn create_in(parent: ExportDirectory, name: &std::ffi::OsStr) -> std::io::Result<Self> {
         let file = parent.create(name)?;
-        // Capture the file identity before writing to a removable or network drive.
+        // Capture the file identity before writing to a removable drive.
         let residue = PendingExport {
             directory: parent.identity,
             name: name.to_owned(),
@@ -578,6 +592,30 @@ fn native_result(status: windows_sys::Win32::Foundation::NTSTATUS) -> std::io::R
 
 #[cfg(windows)]
 impl ExportDirectory {
+    fn is_remote(&self) -> std::io::Result<bool> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::{
+            Wdk::{
+                Storage::FileSystem::{FileFsDeviceInformation, NtQueryVolumeInformationFile},
+                System::SystemServices::{FILE_FS_DEVICE_INFORMATION, FILE_REMOTE_DEVICE},
+            },
+            Win32::System::IO::IO_STATUS_BLOCK,
+        };
+        // A mapped drive or redirected directory can have an ordinary drive-letter path.
+        let mut info = FILE_FS_DEVICE_INFORMATION::default();
+        let mut status = IO_STATUS_BLOCK::default();
+        native_result(unsafe {
+            NtQueryVolumeInformationFile(
+                self.file.as_raw_handle(),
+                &mut status,
+                (&mut info as *mut FILE_FS_DEVICE_INFORMATION).cast(),
+                std::mem::size_of_val(&info) as u32,
+                FileFsDeviceInformation,
+            )
+        })?;
+        Ok(info.Characteristics & FILE_REMOTE_DEVICE != 0)
+    }
+
     fn open(path: &Path) -> std::io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
@@ -855,8 +893,8 @@ fn choose_file(
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::UI::Controls::Dialogs::{
         CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_DONTADDTORECENT,
-        OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
-        OPENFILENAMEW,
+        OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_NOTESTFILECREATE,
+        OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let mut buffer = vec![0_u16; 32_768];
     let name: Vec<_> = filename.encode_utf16().collect();
@@ -897,7 +935,7 @@ fn choose_file(
             | OFN_NOCHANGEDIR
             | OFN_PATHMUSTEXIST
             | if save {
-                OFN_OVERWRITEPROMPT
+                OFN_OVERWRITEPROMPT | OFN_NOTESTFILECREATE
             } else {
                 OFN_FILEMUSTEXIST
             }
