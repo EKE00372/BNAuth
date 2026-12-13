@@ -93,6 +93,7 @@ enum DialogEditor {
     CreateBindUrl,
     NewGroupName,
     GroupRename,
+    ExportFilename,
 }
 
 impl DialogEditor {
@@ -118,6 +119,7 @@ impl DialogEditor {
             CreateBindUrl,
             NewGroupName,
             GroupRename,
+            ExportFilename,
         ] {
             field.reset(ctx);
         }

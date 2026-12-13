@@ -145,7 +145,8 @@ fn imported_vault_reopens_read_only_at_32_mib_and_rejects_larger_files() {
     bytes.resize(native::MAX_FILE, b' ');
     let destination = Directory::new();
     let output = destination.vault();
-    export_file::write(&output, &bytes, Format::Full, Some(&primary)).unwrap();
+    let exported = export_file::write(&primary, "備份", Format::Full, &bytes).unwrap();
+    fs::rename(exported, &output).unwrap();
     assert_eq!(native::read_full(&output).unwrap(), saved);
     let (mut reopened, loaded) = Repository::open(output.clone()).unwrap();
     assert_eq!(loaded.as_ref(), Some(&saved));
@@ -159,7 +160,7 @@ fn imported_vault_reopens_read_only_at_32_mib_and_rejects_larger_files() {
 
     bytes.push(b' ');
     let too_large = "E15：檔案過大\n超過 32 MiB 上限。";
-    let failed = export_file::write(&output, &bytes, Format::Full, Some(&primary));
+    let failed = export_file::write(&primary, "備份", Format::Full, &bytes);
     assert_eq!(failed.unwrap_err(), too_large);
     assert_eq!(fs::read(&output).unwrap(), &bytes[..native::MAX_FILE]);
     fs::write(&output, &bytes).unwrap();

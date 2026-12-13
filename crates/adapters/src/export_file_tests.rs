@@ -1,49 +1,23 @@
 use super::*;
+use crate::common::Directory;
 
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("BNAuth-owned-export-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        // Only recursively remove this freshly generated fixture beneath the
-        // resolved temp directory. remove_dir_all removes junction entries,
-        // rather than traversing their targets.
-        let Ok(root) = fs::canonicalize(&self.0) else {
-            return;
-        };
-        let Ok(parent) = fs::canonicalize(std::env::temp_dir()) else {
-            return;
-        };
-        if root.parent() == Some(parent.as_path())
-            && root
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("BNAuth-owned-export-"))
-            && fs::symlink_metadata(&self.0)
-                .is_ok_and(|metadata| !metadata.file_type().is_symlink())
-        {
-            let _ = fs::remove_dir_all(root);
-        }
-    }
+fn stage_export(path: &Path, bytes: &[u8]) -> ExportTemporary {
+    let mut temporary = ExportTemporary::create(path).unwrap();
+    temporary.file_mut().write_all(bytes).unwrap();
+    temporary.file_mut().sync_all().unwrap();
+    temporary
 }
 
 #[test]
-fn verified_export_handle_blocks_replacement_and_stays_protected_through_install_and_readback() {
+fn verified_export_blocks_replacement_and_survives_cleanup_after_install() {
     let directory = Directory::new();
     let path = directory.0.join("owned.tmp");
     let destination = directory.0.join("匯出.xml");
     let other = directory.0.join("other.tmp");
     fs::write(&destination, b"old export").unwrap();
     fs::write(&other, b"ordinary other file").unwrap();
-    let mut temporary = ExportTemporary::create(&path).unwrap();
     let bytes = b"verified new export";
-    temporary.file_mut().write_all(bytes).unwrap();
-    temporary.file_mut().sync_all().unwrap();
+    let mut temporary = stage_export(&path, bytes);
     temporary.verify(bytes).unwrap();
     assert!(fs::write(&path, b"another write").is_err());
     assert!(fs::rename(&path, directory.0.join("renamed.tmp")).is_err());
@@ -51,14 +25,17 @@ fn verified_export_handle_blocks_replacement_and_stays_protected_through_install
     assert!(fs::remove_file(&path).is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
 
-    temporary.install(&destination, true).unwrap();
-    temporary.verify(bytes).unwrap();
+    temporary
+        .install(destination.file_name().unwrap().to_str().unwrap(), true)
+        .unwrap();
     assert!(!path.exists());
     assert_eq!(fs::read(&destination).unwrap(), bytes);
     assert!(fs::write(&destination, b"concurrent write").is_err());
     assert!(fs::rename(&destination, directory.0.join("moved.xml")).is_err());
-    // Even a later verification failure must not arm temporary cleanup again.
-    assert!(temporary.verify(b"wrong expected bytes").is_err());
+    // Simulate the cleanup requested when the installed path cannot be queried.
+    let mut cleanup = ExportCleanup::default();
+    temporary.cleanup_after_failure(&mut cleanup);
+    assert!(cleanup.pending.is_none());
     drop(temporary);
     assert_eq!(fs::read(&destination).unwrap(), bytes);
     fs::write(&destination, b"ordinary later edit").unwrap();
@@ -96,26 +73,28 @@ fn retarget_junction(directory: &Directory, alias: &Path, target: &Path) {
     junction(alias, target);
 }
 
-#[test]
-fn retargeting_the_selected_parent_cannot_replace_an_unselected_destination() {
-    let directory = Directory::new();
+fn linked_parents(directory: &Directory) -> (PathBuf, PathBuf, PathBuf) {
     let selected = directory.0.join("selected");
     let unselected = directory.0.join("unselected");
     let alias = directory.0.join("alias");
     fs::create_dir(&selected).unwrap();
     fs::create_dir(&unselected).unwrap();
     junction(&alias, &selected);
+    (selected, unselected, alias)
+}
+
+#[test]
+fn retargeting_the_selected_parent_cannot_replace_an_unselected_destination() {
+    let directory = Directory::new();
+    let (selected, unselected, alias) = linked_parents(&directory);
     let filename = "完整備份.bnauth";
     fs::write(selected.join(filename), b"original selected file").unwrap();
     fs::write(unselected.join(filename), b"unselected sentinel").unwrap();
     let bytes = b"verified new export";
-    let mut temporary = ExportTemporary::create(&alias.join("owned.tmp")).unwrap();
-    temporary.file_mut().write_all(bytes).unwrap();
-    temporary.file_mut().sync_all().unwrap();
+    let mut temporary = stage_export(&alias.join("owned.tmp"), bytes);
     temporary.verify(bytes).unwrap();
     retarget_junction(&directory, &alias, &unselected);
-    temporary.install(&alias.join(filename), true).unwrap();
-    temporary.verify(bytes).unwrap();
+    temporary.install(filename, true).unwrap();
     let installed = temporary.installed_path().unwrap();
     assert_eq!(
         installed,
@@ -140,16 +119,17 @@ fn retargeting_the_selected_parent_cannot_replace_an_unselected_destination() {
 #[test]
 fn public_export_returns_the_installed_physical_path_after_the_selected_alias_changes() {
     let directory = Directory::new();
-    let selected = directory.0.join("selected");
-    let unselected = directory.0.join("unselected");
-    let alias = directory.0.join("alias");
-    fs::create_dir(&selected).unwrap();
-    fs::create_dir(&unselected).unwrap();
-    junction(&alias, &selected);
+    let (selected, unselected, alias) = linked_parents(&directory);
     let filename = "繁體標題.xml";
     fs::write(unselected.join(filename), b"unselected sentinel").unwrap();
     let bytes = b"new XML export";
-    let installed = write(&alias.join(filename), bytes, Format::WinAuth2Xml, None).unwrap();
+    let installed = write(
+        &alias.join("BNAuth.bnauth"),
+        "繁體標題",
+        Format::WinAuth2Xml,
+        bytes,
+    )
+    .unwrap();
     assert_eq!(
         installed,
         fs::canonicalize(selected.join(filename)).unwrap()
@@ -167,52 +147,54 @@ fn public_export_returns_the_installed_physical_path_after_the_selected_alias_ch
 #[test]
 fn basename_only_exports_and_relative_primary_protection_work_from_the_current_directory() {
     const CHILD: &str = "BNAUTH_EXPORT_BASENAME_TEST_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let current = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
-        let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
-        assert_eq!(current.parent(), Some(temp.as_path()));
+    fn check(root: &Path, primary: &Path) {
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        fs::write(primary, b"protected primary").unwrap();
+        for (stem, format, name) in [
+            ("繁體標題", Format::WinAuth2Xml, "繁體標題.xml"),
+            ("遊戲分組", Format::Group, "遊戲分組.bnauth"),
+            ("完整備份", Format::Full, "完整備份.bnauth"),
+        ] {
+            let installed = write(primary, stem, format, b"new export").unwrap();
+            assert!(installed.is_absolute());
+            assert_eq!(installed, fs::canonicalize(root.join(name)).unwrap());
+            assert_eq!(fs::read(installed).unwrap(), b"new export");
+        }
+        let numbered = write(primary, "bnauth", Format::Full, b"backup").unwrap();
+        assert_eq!(numbered.file_name().unwrap(), "bnauth(2).bnauth");
+        assert!(write(primary, r".\BNAuth", Format::Full, b"overwrite").is_err());
+        assert_eq!(fs::read(primary).unwrap(), b"protected primary");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 5);
+    }
+
+    // Only the child runs in a different current directory.
+    if let Some(directory) = std::env::var_os(CHILD) {
+        let current = fs::canonicalize(".").unwrap();
+        assert_eq!(current, fs::canonicalize(directory).unwrap());
+        assert_eq!(
+            current.parent().unwrap(),
+            fs::canonicalize(std::env::temp_dir()).unwrap()
+        );
         assert!(
             current
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("BNAuth-owned-export-")
+                .starts_with("BNAuth-test-")
         );
-        assert_eq!(fs::read_dir(".").unwrap().count(), 0);
-        let primary = Path::new("BNAuth.bnauth");
-        fs::write(primary, b"protected primary").unwrap();
-        for (name, format) in [
-            ("繁體標題.xml", Format::WinAuth2Xml),
-            ("遊戲分組.bnauth", Format::Group),
-            ("完整備份.bnauth", Format::Full),
-        ] {
-            let destination = Path::new(name);
-            let installed = write(destination, b"new export", format, Some(primary)).unwrap();
-            assert!(installed.is_absolute());
-            assert_eq!(installed, fs::canonicalize(destination).unwrap());
-            assert_eq!(fs::read(installed).unwrap(), b"new export");
-        }
-        let bound = ExportDirectory::open(Path::new("")).unwrap();
-        assert!(bound.protects(primary, primary).unwrap());
-        drop(bound);
-        for destination in [primary, Path::new(r".\BNAuth.bnauth")] {
-            assert_eq!(
-                write(destination, b"overwrite", Format::Full, Some(primary))
-                    .unwrap_err(),
-                "請勿覆蓋設定檔。"
-            );
-        }
-        assert_eq!(fs::read(primary).unwrap(), b"protected primary");
-        assert_eq!(fs::read_dir(".").unwrap().count(), 4);
+        check(&current, Path::new("BNAuth.bnauth"));
         return;
     }
-    // Give only this exact child test its own working directory. Changing the
-    // parent process CWD would race unrelated tests running on other threads.
+
+    let absolute = Directory::new();
+    let root = fs::canonicalize(&absolute.0).unwrap();
+    check(&root, &root.join("BNAuth.bnauth"));
+
     let directory = Directory::new();
     let thread = std::thread::current();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", thread.name().unwrap(), "--nocapture"])
-        .env(CHILD, "1")
+        .env(CHILD, &directory.0)
         .current_dir(&directory.0)
         .output()
         .unwrap();
@@ -228,12 +210,7 @@ fn basename_only_exports_and_relative_primary_protection_work_from_the_current_d
 #[test]
 fn rooted_creation_and_primary_protection_use_the_bound_parent_after_alias_retarget() {
     let directory = Directory::new();
-    let selected = directory.0.join("selected");
-    let unselected = directory.0.join("unselected");
-    let alias = directory.0.join("alias");
-    fs::create_dir(&selected).unwrap();
-    fs::create_dir(&unselected).unwrap();
-    junction(&alias, &selected);
+    let (selected, unselected, alias) = linked_parents(&directory);
     let primary = selected.join("BNAuth.bnauth");
     fs::write(&primary, b"protected primary").unwrap();
     let bound = ExportDirectory::open(&alias).unwrap();
@@ -245,28 +222,12 @@ fn rooted_creation_and_primary_protection_use_the_bound_parent_after_alias_retar
     file.sync_all().unwrap();
     assert!(selected.join("private.tmp").exists());
     assert!(!unselected.join("private.tmp").exists());
-    assert!(
-        bound
-            .protects(&alias.join("BNAuth.bnauth"), &primary)
-            .unwrap()
-    );
-    assert!(
-        !bound
-            .protects(&alias.join("BNAuth-full.bnauth"), &primary)
-            .unwrap()
-    );
     drop(file);
-    // The public write path must also reject the actually bound primary parent,
-    // including a normal alias to that directory, without changing its bytes.
     retarget_junction(&directory, &alias, &selected);
-    assert!(
-        write(
-            &alias.join("BNAuth.bnauth"),
-            b"new",
-            Format::Full,
-            Some(&primary)
-        )
-        .is_err()
+    let backup = write(&alias.join("BNAuth.bnauth"), "BNAuth", Format::Full, b"new").unwrap();
+    assert_eq!(
+        backup,
+        fs::canonicalize(selected.join("BNAuth(2).bnauth")).unwrap()
     );
     assert_eq!(fs::read(&primary).unwrap(), b"protected primary");
 }
@@ -279,18 +240,69 @@ fn an_open_parent_cannot_be_renamed_and_replaced_until_installation_finishes() {
     fs::create_dir(&selected).unwrap();
     let destination = selected.join("驗證器.xml");
     fs::write(&destination, b"selected old export").unwrap();
-    let mut temporary = ExportTemporary::create(&selected.join("owned.tmp")).unwrap();
-    temporary.file_mut().write_all(b"new export").unwrap();
-    temporary.file_mut().sync_all().unwrap();
+    let mut temporary = stage_export(&selected.join("owned.tmp"), b"new export");
     temporary.verify(b"new export").unwrap();
     assert!(fs::rename(&selected, &moved).is_err());
     assert!(fs::create_dir(&selected).is_err());
-    temporary.install(&destination, true).unwrap();
-    temporary.verify(b"new export").unwrap();
+    temporary
+        .install(destination.file_name().unwrap().to_str().unwrap(), true)
+        .unwrap();
     drop(temporary);
     fs::rename(&selected, &moved).unwrap();
     fs::create_dir(&selected).unwrap();
     fs::write(&destination, b"replacement sentinel").unwrap();
     assert_eq!(fs::read(&destination).unwrap(), b"replacement sentinel");
     assert_eq!(fs::read(moved.join("驗證器.xml")).unwrap(), b"new export");
+}
+
+#[test]
+fn retrying_a_locked_or_replaced_export_temporary_lists_the_path_before_encoding() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let directory = Directory::new();
+    let primary = directory.vault();
+    let mut cleanup = ExportCleanup::default();
+    for format in [Format::WinAuth2Xml, Format::Group, Format::Full] {
+        let name = export_name("測試", format).unwrap();
+        let path = directory.0.join(&name);
+        let residue = directory
+            .0
+            .join(format!(".BNAuth-export-{}.tmp", uuid::Uuid::new_v4()));
+        let mut temporary = stage_export(&residue, b"export part 1");
+        assert!(temporary.verify(b"export part 0").is_err());
+        assert!(temporary.verify(b"export part 1 and part 2").is_err());
+        // Simulate the previous failure leaving its owned file behind.
+        cleanup.pending = temporary.residue.take();
+        drop(temporary.file.take());
+        drop(temporary);
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&residue)
+            .unwrap();
+        assert!(residue.exists());
+        let blocked = |cleanup: &mut ExportCleanup, code: ErrorCode| {
+            let result = write_with_cleanup(
+                cleanup,
+                &primary,
+                "測試",
+                format,
+                || -> Result<Vec<u8>, String> { panic!("cleanup must precede encoding") },
+            );
+            let expected = code.manual_delete(fs::canonicalize(&residue).unwrap().display());
+            assert_eq!(result.unwrap_err(), expected.to_string());
+            assert!(!path.exists());
+        };
+        blocked(&mut cleanup, ErrorCode::FileInUse);
+        drop(locked);
+        fs::rename(&residue, residue.with_extension("old")).unwrap();
+        fs::write(&residue, b"unrelated").unwrap();
+        blocked(&mut cleanup, ErrorCode::DeleteFailed);
+        assert_eq!(fs::read(&residue).unwrap(), b"unrelated");
+        fs::remove_file(&residue).unwrap();
+        write_with_cleanup(&mut cleanup, &primary, "測試", format, || Ok(b"retry")).unwrap();
+        assert!(cleanup.pending.is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"retry");
+        fs::remove_file(path).unwrap();
+    }
 }

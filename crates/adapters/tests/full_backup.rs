@@ -72,7 +72,7 @@ fn full_backup_preserves_shared_memberships_independent_order_and_empty_groups()
     assert_eq!(Format::Full.label(), "完整備份");
     let backup = directory.0.join(filename);
     let backup_contents = native::encode_backup_from_validated(&source).unwrap();
-    export_file::write(&backup, &backup_contents, Format::Full, Some(&primary)).unwrap();
+    export_file::write(&primary, "BNAuth-261124", Format::Full, &backup_contents).unwrap();
     let backup_bytes = fs::read(&backup).unwrap();
     let decoded = native::read_full(&backup).unwrap();
     assert_eq!(decoded, source);
@@ -154,29 +154,27 @@ fn full_reader_rejects_group_and_invalid_files_and_preserves_the_source() {
 }
 
 #[test]
-fn full_export_protects_the_primary_and_rejects_incorrect_extension() {
+fn full_export_protects_the_primary_and_limits_input_to_a_stem() {
     let directory = Directory::new();
     let source = VaultSnapshot::new_empty();
     let primary = directory.vault();
     let bytes = native::encode(&source).unwrap();
     fs::write(&primary, &bytes).unwrap();
-    assert_eq!(
-        export_file::write(&primary, &bytes, Format::Full, Some(&primary))
-            .unwrap_err(),
-        "請勿覆蓋設定檔。"
-    );
-    assert!(
-        export_file::write(
-            &directory.0.join("backup.xml"),
-            &bytes,
-            Format::Full,
-            Some(&primary)
-        )
-        .unwrap_err()
-        .contains(".bnauth")
-    );
+    let path = export_file::write(&primary, "BNAuth", Format::Full, &bytes).unwrap();
+    assert_eq!(path.file_name().unwrap(), "BNAuth(2).bnauth");
+    for stem in [
+        "",
+        "  ",
+        "aux",
+        "..",
+        "../backup",
+        r"C:\backup",
+        "test:stream",
+    ] {
+        assert!(export_file::write(&primary, stem, Format::Full, &bytes).is_err());
+    }
     assert_eq!(fs::read(&primary).unwrap(), bytes.as_slice());
-    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);
 }
 
 #[cfg(windows)]
@@ -184,19 +182,19 @@ fn full_export_protects_the_primary_and_rejects_incorrect_extension() {
 fn all_exports_reject_network_paths_before_encoding() {
     for format in [Format::WinAuth2Xml, Format::Group, Format::Full] {
         for parent in [r"\\server\share", r"\\?\UNC\server\share"] {
-            let destination = PathBuf::from(parent).join(format!("backup.{}", format.extension()));
+            let primary = PathBuf::from(parent).join("BNAuth.bnauth");
             let result = export_file::write_with_cleanup(
                 &mut export_file::ExportCleanup::default(),
-                &destination,
+                &primary,
+                "backup",
                 format,
-                None,
                 || -> Result<Vec<u8>, String> {
                     panic!("network destinations must be rejected before encoding");
                 },
             );
             assert_eq!(
                 result.unwrap_err(),
-                "僅支援匯出到本機磁碟，請重新選擇儲存位置。"
+                "僅支援匯出到本機磁碟，請將 BNAuth 資料夾移至本機磁碟。"
             );
         }
     }

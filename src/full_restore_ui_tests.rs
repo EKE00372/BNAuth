@@ -80,7 +80,7 @@ fn full_backup_counts_all_saved_data_and_cancelling_never_changes_query_or_selec
         .len(),
         1
     );
-    assert_eq!(ui.points("另存新檔").len(), 1);
+    assert_eq!(ui.points("匯出").len(), 1);
     ui.click(ui.point("×"));
     assert!(ui.app.dialog.is_none());
     assert!(ui.app.runtime.export_job.is_none());

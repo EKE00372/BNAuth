@@ -140,13 +140,13 @@ fn group_file_uses_group_name_and_verifies_contents_while_protecting_the_working
     let name = export_file::suggested_backup_filename(&exported.groups[0].name, (2026, 1, 4));
     assert_eq!(name, "遊戲帳號-260104.bnauth");
     let path = directory.0.join(name);
-    export_file::write(&path, &bytes, Format::Group, Some(&primary)).unwrap();
+    export_file::write(&primary, "遊戲帳號-260104", Format::Group, &bytes).unwrap();
     assert_eq!(
         native::decode_group(&fs::read(&path).unwrap()).unwrap(),
         exported
     );
-    let error = export_file::write(&primary, &bytes, Format::Group, Some(&primary)).unwrap_err();
-    assert_eq!(error, "請勿覆蓋設定檔。");
+    let second = export_file::write(&primary, "遊戲帳號-260104", Format::Group, &bytes).unwrap();
+    assert_eq!(second.file_name().unwrap(), "遊戲帳號-260104(2).bnauth");
     assert_eq!(fs::read(&primary).unwrap(), original.as_slice());
-    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 3);
 }

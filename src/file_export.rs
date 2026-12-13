@@ -1,9 +1,9 @@
 use super::*;
-use crate::runtime::{ExportJob, ExportStage, RuntimeState, poll_file_job, start_file_job};
+use crate::runtime::{RuntimeState, poll_file_job, start_file_job};
 use bnauth_adapters::{export_file, native, winauth2};
 use bnauth_core::ErrorCode;
 use export_file::Format;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 pub(super) fn display_file_path(path: &std::path::Path) -> String {
     let text = path.to_string_lossy();
@@ -40,6 +40,7 @@ pub(super) enum ExportTarget {
 
 pub(super) struct ExportForm {
     target: ExportTarget,
+    stem: String,
     error: String,
 }
 
@@ -68,6 +69,7 @@ impl BnAuthApp {
         }
         let mut form = ExportForm {
             target,
+            stem: String::new(),
             error: String::new(),
         };
         match target {
@@ -82,6 +84,11 @@ impl BnAuthApp {
             ExportTarget::Group(id) if self.model.group_count(id) == 0 => return,
             _ => {}
         }
+        let name = match target {
+            ExportTarget::Group(id) if id == self.model.default_group() => "Default",
+            _ => form.name(&self.model),
+        };
+        form.stem = export_file::suggested_stem(form.format(), name);
         self.open_dialog(ctx, Dialog::Export(form));
     }
 
@@ -122,69 +129,50 @@ impl BnAuthApp {
             ui.add_space(8.0);
             ui.colored_label(RED, "檔案以明文儲存。");
         }
+        let busy = self.runtime.export_job.is_some();
+        ui.add_space(8.0);
+        ui.label("檔名");
+        egui::containers::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(&mut form.stem)
+                        .id(DialogEditor::ExportFilename.id())
+                        .desired_width(f32::INFINITY),
+                );
+            },
+            |ui| ui.label(format!(".{}", format.extension())),
+        );
+        ui.label("檔案會存到 BNAuth.exe 所在的資料夾，同名檔案會自動編號。");
         if !form.error.is_empty() {
             ui.add_space(8.0);
             ui.colored_label(RED, &form.error);
         }
         ui.add_space(12.0);
-        if let Some(job) = &self.runtime.export_job {
+        if busy {
             ui.horizontal(|ui| {
                 ui.spinner();
                 if self.runtime.close_requested {
                     ui.label("將在檔案匯出結束後關閉。");
-                } else if job.stage == ExportStage::WriteFile {
-                    ui.label(format!("正在寫入{}", format.label()));
                 } else {
-                    ui.label("正在準備匯出；請在另存視窗選擇位置，或取消另存。");
+                    ui.label(format!("正在寫入{}", format.label()));
                 }
             });
-        } else if ui
-            .add(egui::Button::new(egui::RichText::new("另存新檔").color(ON_ACCENT)).fill(BLUE))
-            .clicked()
-        {
-            let name = match form.target {
-                ExportTarget::Group(id) if id == self.model.default_group() => "Default",
-                _ => form.name(&self.model),
-            }
-            .to_owned();
-            let primary = self.runtime.path.clone();
-            let owner = export_file::active_window();
-            if let Err(error) = self
-                .runtime
-                .start_export_job(ExportStage::ChoosePath, move || {
-                    let directory = primary
-                        .parent()
-                        .ok_or_else(|| ErrorCode::ReadFailed.notice().to_string())?;
-                    export_file::choose_path(directory, &name, owner, format)
-                })
-            {
-                form.error = error;
-            }
+            return;
         }
-    }
-}
-
-impl ExportStage {
-    fn error(self) -> ErrorCode {
-        match self {
-            Self::ChoosePath => ErrorCode::ReadFailed,
-            Self::WriteFile => ErrorCode::WriteFailed,
+        if ui
+            .add(egui::Button::new(egui::RichText::new("匯出").color(ON_ACCENT)).fill(BLUE))
+            .clicked()
+            && let Err(error) = self.runtime.write_export(form)
+        {
+            form.error = error;
         }
     }
 }
 
 impl RuntimeState {
-    fn start_export_job(
-        &mut self,
-        stage: ExportStage,
-        job: impl FnOnce() -> Result<Option<PathBuf>, String> + Send + 'static,
-    ) -> Result<(), String> {
-        let result = start_file_job(&self.ui_ctx, "bnauth-file-export", stage.error(), job)?;
-        self.export_job = Some(ExportJob { stage, result });
-        Ok(())
-    }
-
-    fn write_export(&mut self, form: &mut ExportForm, path: PathBuf) -> Result<(), String> {
+    fn write_export(&mut self, form: &mut ExportForm) -> Result<(), String> {
         form.error.clear();
         let format = form.format();
         let current = self.app.current.as_ref().ok_or("請先建立或開啟資料庫。")?;
@@ -199,7 +187,7 @@ impl RuntimeState {
                     .clone();
                 winauth2::validate(&record)?;
                 let offset = clock.map(|record| record.offset_ms);
-                return self.start_export_write(path, format, move || {
+                return self.start_export_write(form.stem.clone(), format, move || {
                     Ok(winauth2::encode_from_validated(&record, offset))
                 });
             }
@@ -210,7 +198,7 @@ impl RuntimeState {
         let service_time_sync = bnauth_core::ServiceTimeSync {
             battlenet: clock.cloned(),
         };
-        self.start_export_write(path, format, move || {
+        self.start_export_write(form.stem.clone(), format, move || {
             let mut file = match group {
                 Some(id) => current.export_group(id)?,
                 None => current.as_ref().clone(),
@@ -222,19 +210,25 @@ impl RuntimeState {
 
     fn start_export_write<B: AsRef<[u8]>>(
         &mut self,
-        path: PathBuf,
+        stem: String,
         format: Format,
         encode: impl FnOnce() -> Result<B, String> + Send + 'static,
     ) -> Result<(), String> {
         let primary = self.path.clone();
         let cleanup = Arc::clone(&self.export_cleanup);
-        self.start_export_job(ExportStage::WriteFile, move || {
-            let mut cleanup = cleanup
-                .lock()
-                .map_err(|_| ErrorCode::WriteFailed.notice().to_string())?;
-            export_file::write_with_cleanup(&mut cleanup, &path, format, Some(&primary), encode)
-                .map(Some)
-        })
+        self.export_job = Some(start_file_job(
+            &self.ui_ctx,
+            "bnauth-file-export",
+            ErrorCode::WriteFailed,
+            move || {
+                let mut cleanup = cleanup
+                    .lock()
+                    .map_err(|_| ErrorCode::WriteFailed.notice().to_string())?;
+                export_file::write_with_cleanup(&mut cleanup, &primary, &stem, format, encode)
+                    .map(Some)
+            },
+        )?);
+        Ok(())
     }
 }
 
@@ -243,23 +237,10 @@ impl BnAuthApp {
         let Some(job) = &self.runtime.export_job else {
             return;
         };
-        let stage = job.stage;
-        let Some(result) = poll_file_job(&job.result, stage.error()) else {
+        let Some(result) = poll_file_job(job, ErrorCode::WriteFailed) else {
             return;
         };
         self.runtime.export_job = None;
-        let result = match (stage, result) {
-            (ExportStage::ChoosePath, Ok(Some(path))) => {
-                let Some(Dialog::Export(form)) = &mut self.dialog else {
-                    return;
-                };
-                match self.runtime.write_export(form, path) {
-                    Ok(()) => return,
-                    Err(error) => Err(error),
-                }
-            }
-            (_, result) => result,
-        };
         match result {
             Ok(Some(path)) => {
                 let label = if let Some(Dialog::Export(form)) = &self.dialog {
@@ -269,6 +250,7 @@ impl BnAuthApp {
                 };
                 if matches!(self.dialog, Some(Dialog::Export(_))) {
                     self.dialog = None;
+                    DialogEditor::ExportFilename.reset(ctx);
                 }
                 self.notify(format!("已匯出{label}：{}", display_file_path(&path)));
             }

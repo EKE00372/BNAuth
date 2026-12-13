@@ -1,5 +1,4 @@
 use super::*;
-use crate::runtime::{ExportJob, ExportStage};
 use bnauth_adapters::export_file::Format;
 use std::{path::PathBuf, sync::mpsc};
 
@@ -18,7 +17,7 @@ fn group_preview_counts_the_whole_saved_group_and_cancel_keeps_data_and_selectio
     assert_eq!(ui.points("遊戲帳號").len(), 1);
     assert_eq!(ui.points("匯出此分組的驗證器，共 6 個。").len(), 1);
     assert_eq!(ui.points("分組名稱及組內排序會一併保存。").len(), 1);
-    assert_eq!(ui.points("另存新檔").len(), 1);
+    assert_eq!(ui.points("匯出").len(), 1);
     ui.click(ui.point("×"));
     assert!(ui.app.dialog.is_none());
     assert_eq!(ui.app.runtime.app.current, original);
@@ -43,17 +42,8 @@ fn export_ui() -> GroupUi {
     ui
 }
 
-fn mock_export_worker(
-    ui: &mut GroupUi,
-    stage: ExportStage,
-) -> mpsc::Sender<Result<Option<PathBuf>, String>> {
-    let (sender, result) = mpsc::channel();
-    ui.app.runtime.export_job = Some(ExportJob { stage, result });
-    sender
-}
-
 #[test]
-fn native_dialog_cancel_and_worker_failure_allow_retry_without_saving_the_vault() {
+fn worker_failure_allows_renaming_and_retry_without_saving_the_vault() {
     let directory = export_directory();
     let mut ui = export_ui();
     ui.app.runtime.path = directory.join("BNAuth.bnauth");
@@ -66,25 +56,33 @@ fn native_dialog_cancel_and_worker_failure_allow_retry_without_saving_the_vault(
     let error = bnauth_core::ErrorCode::DeleteFailed
         .manual_delete(r"C:\備份\.BNAuth-export-test.tmp")
         .to_string();
-    let tx = mock_export_worker(&mut ui, ExportStage::WriteFile);
+    let (tx, result) = mpsc::channel();
+    ui.app.runtime.export_job = Some(result);
     assert!(ui.app.runtime.close_blocked());
     ui.app.runtime.close_requested = true;
     tx.send(Err(error.clone())).unwrap();
     ui.app.poll_runtime(&ui.ctx);
     assert!(!ui.app.runtime.close_requested);
-
-    let tx = mock_export_worker(&mut ui, ExportStage::ChoosePath);
-    assert!(ui.app.runtime.close_blocked());
-    tx.send(Ok(None)).unwrap();
-    ui.app.poll_runtime(&ui.ctx);
     assert!(matches!(ui.app.dialog, Some(Dialog::Export(_))));
     assert!(!ui.app.runtime.close_blocked());
 
     ui.frame(Vec::new());
     assert_eq!(ui.points(&error).len(), 1);
+    let editor = DialogEditor::ExportFilename.id();
+    ui.ctx.memory_mut(|memory| memory.request_focus(editor));
+    ui.frame(vec![
+        egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        },
+        egui::Event::Paste("retry".into()),
+    ]);
     let path = directory.join("retry.xml");
-    start_export(&mut ui, path.clone());
-    ui.frame(Vec::new());
+    start_export(&mut ui, Format::WinAuth2Xml);
+    assert!(!ui.ctx.read_response(editor).unwrap().enabled());
     assert!(ui.points(&error).is_empty());
     finish_export(&mut ui);
     assert!(ui.app.dialog.is_none());
@@ -112,13 +110,11 @@ fn export_directory() -> PathBuf {
     path
 }
 
-fn start_export(ui: &mut GroupUi, path: PathBuf) {
+fn start_export(ui: &mut GroupUi, format: Format) {
     ui.advance(3);
-    assert_eq!(ui.points("另存新檔").len(), 1);
+    assert_eq!(ui.points(&format!(".{}", format.extension())).len(), 1);
     assert!(ui.app.runtime.export_job.is_none());
-    let chooser = mock_export_worker(ui, ExportStage::ChoosePath);
-    chooser.send(Ok(Some(path))).unwrap();
-    ui.app.poll_file_export(&ui.ctx);
+    ui.click(ui.point("匯出"));
     assert!(ui.app.runtime.export_job.is_some());
 }
 
@@ -160,11 +156,16 @@ fn read_only_exports_use_committed_memberships_without_saving() {
             Format::Full => ui.app.open_export(&ui.ctx, ExportTarget::Full),
         }
         assert!(matches!(ui.app.dialog, Some(Dialog::Export(_))));
-        let path = directory.join(format!("export.{}", format.extension()));
-        start_export(&mut ui, path.clone());
+        start_export(&mut ui, format);
         finish_export(&mut ui);
         assert!(ui.app.dialog.is_none(), "{} 匯出失敗", format.label());
-
+        let path = directory
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         assert_eq!(path.extension().unwrap(), format.extension());
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
@@ -200,7 +201,7 @@ fn read_only_exports_use_committed_memberships_without_saving() {
 }
 
 #[test]
-fn exports_use_the_clock_at_path_selection_and_release_the_close_guard_after_writing() {
+fn exports_use_the_clock_at_write_start_and_release_the_close_guard_after_writing() {
     let directory = export_directory();
     for format in FORMATS {
         let mut ui = export_ui();
@@ -224,14 +225,12 @@ fn exports_use_the_clock_at_path_selection_and_release_the_close_guard_after_wri
             assert_eq!(form.name(&ui.app.model), "預設");
         }
         let original = ui.current().clone();
-        let path = directory.join(format!("export.{}", format.extension()));
-        let chooser = mock_export_worker(&mut ui, ExportStage::ChoosePath);
-        // Both replies are ready on the first poll after the native chooser returns.
+        // The calibration arrives after the preview opens, before the export starts.
         let sample = crate::test_support::sample(820);
         let record = sample.record.clone();
         tx.send(Ok(sample)).unwrap();
-        chooser.send(Ok(Some(path.clone()))).unwrap();
         ui.app.poll_runtime(&ui.ctx);
+        start_export(&mut ui, format);
         ui.frame(Vec::new());
         ui.click(ui.point("×"));
         assert!(matches!(ui.app.dialog, Some(Dialog::Export(_))));
@@ -239,6 +238,19 @@ fn exports_use_the_clock_at_path_selection_and_release_the_close_guard_after_wri
         assert!(ui.app.runtime.close_blocked());
 
         finish_export(&mut ui);
+        let path = directory
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        match format {
+            Format::Group => assert!(name.starts_with("Default-") && name.ends_with(".bnauth")),
+            Format::Full => assert!(name.starts_with("BNAuth-") && name.ends_with(".bnauth")),
+            Format::WinAuth2Xml => assert_eq!(name, "已保存的匯出標題.xml"),
+        }
         let installed = std::fs::canonicalize(&path).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();

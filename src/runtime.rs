@@ -361,17 +361,6 @@ impl<T> Drop for WorkerReply<T> {
 
 type FileReceiver<T> = Receiver<Result<Option<T>, String>>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ExportStage {
-    ChoosePath,
-    WriteFile,
-}
-
-pub struct ExportJob {
-    pub stage: ExportStage,
-    pub result: FileReceiver<PathBuf>,
-}
-
 pub(crate) fn start_file_job<T: Send + 'static>(
     ctx: &Context,
     name: &str,
@@ -449,7 +438,7 @@ pub struct RuntimeState {
     pub sync_manual: bool,
     #[cfg(test)]
     pub sync_requests: usize,
-    pub export_job: Option<ExportJob>,
+    pub export_job: Option<FileReceiver<PathBuf>>,
     pub export_cleanup: Arc<Mutex<bnauth_adapters::export_file::ExportCleanup>>,
     pub group_import_rx: Option<FileReceiver<GroupImportFile>>,
     pub full_restore_rx: Option<FileReceiver<crate::app::full_restore::RestoreFile>>,

@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("Supply an output directory")?,
     );
     fs::create_dir_all(&directory)?;
+    let primary = directory.join("BNAuth.bnauth");
     let empty = VaultSnapshot::new_empty();
     let mut vault = prepare_import(
         &empty,
@@ -34,15 +35,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("with-serial-zero", Some(0)),
     ] {
         let xml = winauth2::encode(record, offset)?;
-        export_file::write(
-            &directory.join(format!("{name}.xml")),
-            xml.as_bytes(),
-            Format::WinAuth2Xml,
-            None,
-        )?;
+        export_file::write(&primary, name, Format::WinAuth2Xml, xml.as_bytes())?;
     }
     // Also make an isolated vault for manual testing of the desktop export flow.
-    fs::write(directory.join("BNAuth.bnauth"), &*native::encode(&vault)?)?;
+    fs::write(&primary, &*native::encode(&vault)?)?;
     let record = &mut vault.authenticators[0];
     record.serial = None;
     record.restore_code = None;
@@ -52,12 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("seed-only-offset", Some(-1234)),
     ] {
         let xml = winauth2::encode(record, offset)?;
-        export_file::write(
-            &directory.join(format!("{name}.xml")),
-            xml.as_bytes(),
-            Format::WinAuth2Xml,
-            None,
-        )?;
+        export_file::write(&primary, name, Format::WinAuth2Xml, xml.as_bytes())?;
     }
     println!(
         "Generated six XML fixtures and an isolated vault using only the public RFC 6238 test key."

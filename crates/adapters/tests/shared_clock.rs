@@ -102,20 +102,20 @@ fn disk_reopen_uses_the_same_shared_calibration_for_rows_backups_and_xml_includi
         }
 
         let full_backup = export_file::write(
-            &directory.0.join("完整備份.bnauth"),
-            &native::encode(&reopened).unwrap(),
+            &primary,
+            "完整備份",
             Format::Full,
-            Some(&primary),
+            &native::encode(&reopened).unwrap(),
         )
         .unwrap();
         let backed_up = native::read_full(&full_backup).unwrap();
         assert_eq!(backed_up, reopened);
         let group = reopened.export_group(reopened.groups[1].id).unwrap();
         let group_backup = export_file::write(
-            &directory.0.join("分組備份.bnauth"),
-            &native::encode_group(&group).unwrap(),
+            &primary,
+            "分組備份",
             Format::Group,
-            Some(&primary),
+            &native::encode_group(&group).unwrap(),
         )
         .unwrap();
         let backed_up_group = native::read_group(&group_backup).unwrap();
