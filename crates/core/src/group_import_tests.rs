@@ -128,6 +128,26 @@ fn same_name_uses_the_first_available_numbered_group() {
 }
 
 #[test]
+fn overlong_source_group_name_is_shortened_before_preview_without_splitting_a_character() {
+    let mut source = source();
+    let expected = format!("A{}", "測".repeat(11));
+    let original = format!("{expected}ＢZ");
+    source.groups[0].name = original.clone();
+    let preview = prepare_group_import(&VaultSnapshot::new_empty(), &source).unwrap();
+    let group_id = preview.group_id;
+    assert_eq!(preview.group_name(), expected);
+    assert_eq!(preview.first_record(), &source.authenticators[0]);
+    let candidate = preview.into_candidate();
+    assert_eq!(candidate.groups[1].name, expected);
+    assert_eq!(source.groups[0].name, original);
+    assert!(
+        group_records(&candidate, group_id)
+            .iter()
+            .eq(source.authenticators.iter())
+    );
+}
+
+#[test]
 fn automatic_suffix_counts_toward_the_limit_and_is_never_truncated() {
     let mut source = source();
     let prefix = "測".repeat(10);

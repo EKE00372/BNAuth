@@ -29,7 +29,7 @@ pub fn prepare_full_restore(
     target: Option<&VaultSnapshot>,
     source: &VaultSnapshot,
 ) -> Result<FullRestorePreview, String> {
-    let source = ValidatedBackup::new(source.clone(), false)?;
+    let source = ValidatedBackup::for_import(source.clone(), false)?;
     if let Some(target) = target {
         target.validate()?;
     }

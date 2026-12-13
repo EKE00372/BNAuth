@@ -96,6 +96,30 @@ fn full_reader_accepts_v2_bom_and_crlf_but_rejects_v1_without_modifying_source_b
     assert_eq!(native::read_full(&path).unwrap(), source);
     assert_eq!(fs::read(&path).unwrap(), bytes);
 
+    // Preserve the valid group even when it follows two names with the same prefix.
+    let mut external = full_fixture();
+    let stem = "測".repeat(12);
+    external.groups[1].name = format!("{stem}甲");
+    external.groups[2].name = format!("{stem}乙");
+    external.groups[3].name = stem;
+    let bytes = serde_json::to_vec(&external).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        native::decode(&bytes).unwrap_err(),
+        ErrorCode::CorruptFile.notice().to_string()
+    );
+    let restored = native::read_full_for_restore(&path)
+        .unwrap()
+        .into_snapshot();
+    external.groups[1].name = format!("{}(2)", "測".repeat(10));
+    external.groups[2].name = format!("{}(3)", "測".repeat(10));
+    assert_eq!(restored, external);
+    assert_eq!(
+        native::decode(&native::encode(&restored).unwrap()).unwrap(),
+        restored
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
     let mut old = serde_json::to_value(&source).unwrap();
     old["schema_version"] = 1.into();
     old.as_object_mut().unwrap().remove("group_memberships");

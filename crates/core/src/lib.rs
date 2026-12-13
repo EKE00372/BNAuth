@@ -28,7 +28,7 @@ pub use recovery::{
 };
 pub use secret::{Secret, totp};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -193,6 +193,33 @@ impl VaultIndex {
 }
 
 impl ValidatedBackup {
+    /// Only external backups may shorten names. Opening a working vault is strict.
+    pub fn for_import(mut snapshot: VaultSnapshot, group: bool) -> Result<Self, String> {
+        if snapshot.scope == (if group { "group" } else { "full" })
+            && snapshot.groups.iter().any(|g| group_name_too_long(&g.name))
+        {
+            // Reserve the original names first. Only shortened names can be renumbered.
+            let mut reserved = HashSet::with_capacity(snapshot.groups.len());
+            for g in snapshot.groups.iter() {
+                if g.name.contains('\0') || !reserved.insert(g.name.to_lowercase()) {
+                    return Err(ErrorCode::CorruptFile.notice().to_string());
+                }
+            }
+            for g in snapshot.groups.iter_mut() {
+                if !g.is_ungrouped && group_name_too_long(&g.name) {
+                    let mut prefix = group_name_prefix(&g.name, "");
+                    if prefix.trim().is_empty() {
+                        prefix = group_name_prefix(g.name.trim_start(), "");
+                    }
+                    g.name = prefix.to_owned();
+                    assign_import_group_name(&mut g.name, |key| reserved.contains(key));
+                    reserved.insert(g.name.to_lowercase());
+                }
+            }
+        }
+        Self::new(snapshot, group)
+    }
+
     pub fn new(snapshot: VaultSnapshot, group: bool) -> Result<Self, String> {
         // Malformed files take precedence over a type mismatch.
         let actual_group = snapshot.scope == "group";

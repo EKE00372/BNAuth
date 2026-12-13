@@ -41,7 +41,7 @@ pub fn prepare_group_import(
     target: &VaultSnapshot,
     source: &VaultSnapshot,
 ) -> Result<GroupImportPreview, String> {
-    let source = ValidatedBackup::new(source.clone(), true)?;
+    let source = ValidatedBackup::for_import(source.clone(), true)?;
     prepare_group_import_from_validated(target.clone(), source)
 }
 

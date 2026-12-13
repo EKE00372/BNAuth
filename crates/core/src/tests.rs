@@ -288,20 +288,20 @@ fn editor_limits_are_enforced_for_vault_and_backup_files() {
         file.authenticators[0].name.pop();
         file.authenticators[0].description.push('b');
         assert_eq!(
-            ValidatedBackup::new(file.clone(), is_group).unwrap_err(),
+            ValidatedBackup::for_import(file.clone(), is_group).unwrap_err(),
             corrupt
         );
         file.authenticators[0].description.pop();
         file.authenticators[0].alias.push('a');
         assert_eq!(
-            ValidatedBackup::new(file.clone(), is_group).unwrap_err(),
+            ValidatedBackup::for_import(file.clone(), is_group).unwrap_err(),
             corrupt
         );
         file.authenticators[0].alias.pop();
         for invalid in ["", "ABC123456!", "ABC12345678"] {
             file.authenticators[0].restore_code = Some(invalid.into());
             assert_eq!(
-                ValidatedBackup::new(file.clone(), is_group).unwrap_err(),
+                ValidatedBackup::for_import(file.clone(), is_group).unwrap_err(),
                 corrupt
             );
         }

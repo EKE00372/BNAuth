@@ -147,11 +147,11 @@ pub fn read_full(path: &Path) -> Result<VaultSnapshot, String> {
 }
 
 pub fn read_group_for_import(path: &Path) -> Result<ValidatedBackup, String> {
-    ValidatedBackup::new(parse_snapshot(&read_bytes(path)?)?, true)
+    ValidatedBackup::for_import(parse_snapshot(&read_bytes(path)?)?, true)
 }
 
 pub fn read_full_for_restore(path: &Path) -> Result<ValidatedBackup, String> {
-    ValidatedBackup::new(parse_snapshot(&read_bytes(path)?)?, false)
+    ValidatedBackup::for_import(parse_snapshot(&read_bytes(path)?)?, false)
 }
 
 pub(crate) fn checked_file_size(size: u64) -> Result<usize, String> {

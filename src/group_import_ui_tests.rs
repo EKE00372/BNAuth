@@ -13,7 +13,7 @@ fn select_group_file(ui: &mut GroupUi, source: &VaultSnapshot) {
     let source = source.clone();
     ui.app
         .start_group_import_job(move || {
-            let source = bnauth_core::ValidatedBackup::new(source, true)?;
+            let source = bnauth_core::ValidatedBackup::for_import(source, true)?;
             Ok(Some(("來源分組.bnauth".into(), source)))
         })
         .unwrap();
@@ -350,13 +350,69 @@ fn empty_group_file_is_rejected_and_another_file_can_be_imported() {
 }
 
 #[test]
+fn truncated_import_name_is_numbered_before_preview_and_saved_as_shown() {
+    let mut ui = GroupUi::new();
+    ui.size = MINIMUM_SIZE;
+    let mut backup = source();
+    let mut target = VaultSnapshot::new_empty();
+    let original = "魔獸世界台服正式服公會團";
+    for name in [original, "魔獸世界台服正式服公(2)"] {
+        crate::test_support::add_group(&mut target, name);
+    }
+    ui.use_memory_vault(target.clone());
+    backup.groups[0].name = format!("{original}備份");
+    show_loaded(&mut ui, &backup);
+    let name = "魔獸世界台服正式服公(3)";
+    assert_summary(&ui, name, 2);
+    assert_eq!(ui.points("第一筆驗證器：第一筆").len(), 1);
+    assert_eq!(ui.app.runtime.app.current.as_deref(), Some(&target));
+    assert!(!ui.app.runtime.app.has_pending());
+    ui.assert_preview_code(&backup.authenticators[0].secret);
+    assert_eq!(ui.app.runtime.sync_requests, 0);
+    ui.click(ui.point("匯入"));
+    wait_runtime(&mut ui);
+    assert_eq!(ui.app.runtime.sync_requests, 1);
+    let saved = ui.app.runtime.app.current.as_ref().unwrap();
+    assert_eq!(saved.groups.last().unwrap().name, name);
+    assert_eq!(
+        &saved.groups[..target.groups.len()],
+        target.groups.as_slice()
+    );
+    assert_eq!(saved.revision, 1);
+    assert_eq!(ui.app.model.rows_in_group(ui.app.group), &[0, 1]);
+    assert_eq!(backup.groups[0].name, format!("{original}備份"));
+    saved.validate().unwrap();
+}
+
+#[test]
+fn picking_another_file_replaces_the_shortened_group_preview() {
+    let mut ui = GroupUi::new();
+    ui.use_memory_vault(VaultSnapshot::new_empty());
+    let mut backup = source();
+    backup.groups[0].name = "舊組名".repeat(10);
+    show_loaded(&mut ui, &backup);
+    let proposed = format!("匯入「{}」分組，內有 2 個驗證器。", "舊組名".repeat(4));
+    assert_eq!(ui.points(&proposed).len(), 1);
+    ui.app.start_group_import_job(|| Ok(None)).unwrap();
+    wait_group_import_preview(&mut ui);
+    assert_eq!(ui.points(&proposed).len(), 1);
+    select_group_file(&mut ui, &source());
+    wait_group_import_preview(&mut ui);
+    assert!(ui.points(&proposed).is_empty());
+    assert_summary(&ui, "匯入來源分組", 2);
+    ui.click(ui.point("×"));
+    assert!(!ui.app.runtime.app.has_pending());
+    assert_eq!(ui.app.model.groups.len(), 1);
+}
+
+#[test]
 fn failed_import_preserves_the_candidate_and_retry_or_discard_does_not_duplicate_data() {
     for retry in [false, true] {
         let (mut ui, mut backup) = preview_ui();
         let gate = gated_repository(&mut ui, 1);
         gate.release();
         let original = ui.current().clone();
-        backup.groups[0].name = "跨組備份".repeat(3);
+        backup.groups[0].name = "跨組備份".repeat(4);
         select_group_file(&mut ui, &backup);
         wait_group_import_preview(&mut ui);
         let name = "跨組備份".repeat(3);

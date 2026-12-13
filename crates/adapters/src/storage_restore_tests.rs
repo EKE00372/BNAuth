@@ -39,7 +39,9 @@ fn replacement_keeps_complete_restored_data_after_reopen_without_making_a_copy()
     let mut backup = replacement(&VaultSnapshot::new_empty());
     backup.revision = 7;
     let source = dir.0.join("完整備份.bnauth");
-    let source_bytes = serde_json::to_vec(&backup).unwrap();
+    let mut external = backup.clone();
+    external.groups[1].name.push_str("超出部分");
+    let source_bytes = serde_json::to_vec(&external).unwrap();
     fs::write(&source, &source_bytes).unwrap();
     let preview = bnauth_core::prepare_full_restore_from_validated(
         loaded.as_ref().map(Into::into),
