@@ -25,7 +25,10 @@ fn click(ui: &mut GroupUi, label: &str) {
 }
 
 fn press_key(ui: &mut GroupUi, key: egui::Key, modifiers: egui::Modifiers) {
-    for pressed in [true, false] {
+    // Hold Escape across the frame that dismisses the menu. egui marks any
+    // further press before release as a repeat.
+    let held = (key == egui::Key::Escape).then_some(true);
+    for pressed in held.into_iter().chain([true, false]) {
         frame(
             ui,
             vec![
@@ -37,7 +40,7 @@ fn press_key(ui: &mut GroupUi, key: egui::Key, modifiers: egui::Modifiers) {
 }
 
 #[test]
-fn cancelled_batch_deletion_shows_its_group_without_saving() {
+fn delete_shortcuts_respect_menus_and_each_cancelled_batch_shows_its_group_without_saving() {
     let mut ui = GroupUi::new();
     let vault = list_vault(1_000);
     ui.use_memory_vault(vault.clone());
@@ -47,6 +50,15 @@ fn cancelled_batch_deletion_shows_its_group_without_saving() {
     }
     let token = ui.app.model.change_token();
     click(&mut ui, "Row 0000");
+    click(&mut ui, "移動");
+    press_key(&mut ui, egui::Key::A, egui::Modifiers::CTRL);
+    assert_eq!(ui.app.selected.len(), 1);
+    press_key(&mut ui, egui::Key::Delete, egui::Modifiers::NONE);
+    assert!(ui.app.dialog.is_none());
+    assert!(egui::Popup::is_any_open(&ui.ctx));
+    press_key(&mut ui, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!egui::Popup::is_any_open(&ui.ctx));
+    assert_eq!(ui.app.selected.len(), 1);
     press_key(&mut ui, egui::Key::A, egui::Modifiers::CTRL);
     press_key(&mut ui, egui::Key::Delete, egui::Modifiers::NONE);
     assert_eq!(ui.app.selected.len(), 100);

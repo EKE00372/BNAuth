@@ -1745,9 +1745,18 @@ impl BnAuthApp {
         if list_has_input
             && self.dialog.is_none()
             && !drag_active
+            && !ctx.any_popup_open()
         {
+            // Holding a key while dismissing a menu or editor must not
+            // repeat that action on the list once it receives input again.
             let pressed = |key, modifiers| {
-                ctx.input(|input| input.key_pressed(key) && input.modifiers.matches_exact(modifiers))
+                ctx.input(|input| {
+                    input.events.iter().any(|event| {
+                        matches!(event, egui::Event::Key {
+                            key: k, modifiers: m, pressed: true, repeat: false, ..
+                        } if *k == key && m.matches_exact(modifiers))
+                    })
+                })
             };
             if pressed(egui::Key::A, egui::Modifiers::CTRL) {
                 self.select_all_visible();
