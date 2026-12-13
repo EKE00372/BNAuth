@@ -1297,7 +1297,7 @@ fn clock_warning_is_shown_on_busy_pages_and_not_replaced_by_hidden_commit_ack() 
         for _ in 0..3 {
             visible_frame(&mut ui, NORMAL_SIZE, false);
         }
-        assert!(!ui.points(CLOCK_DEVIATION_NOTICE).is_empty());
+        assert!(ui.point(CLOCK_DEVIATION_NOTICE).y < ui.point("已保存").y);
     }
 }
 

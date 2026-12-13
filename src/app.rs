@@ -1823,29 +1823,40 @@ impl BnAuthApp {
         self.show_dialog(&ctx);
     }
     fn show_notifications(&mut self, ctx: &egui::Context) {
-        let Some((message, remaining)) = self.notifications.visible_for(Instant::now()) else {
+        let Some((messages, remaining)) = self.notifications.visible_for(Instant::now()) else {
             return;
         };
         ctx.request_repaint_after(remaining);
-        egui::Area::new(egui::Id::unique("toast"))
-            .anchor(Align2::CENTER_BOTTOM, [0.0, -53.0])
-            .order(egui::Order::Tooltip)
-            .interactable(false)
-            .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(TINT)
-                    .stroke(Stroke::new(1.0, LINE))
-                    .inner_margin(10)
-                    .show(ui, |ui| {
-                        ui.set_max_width((ctx.content_rect().width() - 50.0).max(160.0));
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(message).color(ON_ACCENT).size(12.0),
-                            )
-                            .halign(egui::Align::Center),
-                        );
-                    });
-            });
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::unique("toast"),
+        ));
+        let content = ctx.content_rect();
+        let mut bottom = content.center_bottom() - Vec2::new(0.0, FOOTER_HEIGHT + 9.0);
+        for message in messages.rev() {
+            let mut job = egui::text::LayoutJob::simple(
+                message.to_owned(),
+                FontId::proportional(12.0),
+                ON_ACCENT,
+                (content.width() - 50.0).max(160.0),
+            );
+            job.halign = egui::Align::Center;
+            let text = painter.layout_job(job);
+            let rect = Align2::CENTER_BOTTOM.anchor_size(bottom, text.size() + Vec2::splat(22.0));
+            painter.rect(
+                rect,
+                0,
+                TINT,
+                Stroke::new(1.0, LINE),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                rect.center() - text.rect.center().to_vec2(),
+                text,
+                ON_ACCENT,
+            );
+            bottom.y = rect.top() - 6.0;
+        }
     }
     fn schedule_recovery_timeout(&self, ctx: &egui::Context) {
         if let Some(Dialog::EmailRecovery(form)) = &self.dialog

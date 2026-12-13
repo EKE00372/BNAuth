@@ -120,10 +120,9 @@ fn a_failed_clock_save_keeps_the_sample_and_retry_saves_it_without_another_netwo
         assert!(!runtime.app.has_pending() && runtime.sync_rx.is_none());
         assert_eq!(runtime.sync_requests, 1);
         let messages = ui.app.notifications.visible(Instant::now());
+        assert_eq!(messages.last(), Some(&"校時成功"));
         if clock_jump {
-            assert_eq!(messages, ["E13：時間偏差過大，請重新校時"]);
-        } else {
-            assert_eq!(messages, ["校時成功"]);
+            assert!(messages.contains(&"E13：時間偏差過大，請重新校時"));
         }
         let candidates = control.candidates();
         assert_eq!(candidates.len(), 2);
@@ -529,7 +528,10 @@ fn full_restore_confirmation_replaces_only_invalid_source_calibration() {
                 wait_runtime(&mut ui);
                 assert!(ui.app.runtime.pending_save.is_none());
                 assert_eq!(control.commits(), 1);
-                assert_eq!(ui.app.notifications.visible(now), ["正在校時"]);
+                assert_eq!(
+                    ui.app.notifications.visible(now),
+                    ["正在校時", "已還原完整資料庫"]
+                );
             }
 
             let fresh = sample(900);
@@ -549,7 +551,7 @@ fn full_restore_confirmation_replaces_only_invalid_source_calibration() {
         wait_runtime(&mut ui);
         let messages = ui.app.notifications.visible(now);
         if pending_calibration || late_record.is_some() {
-            assert_eq!(messages, ["校時成功"]);
+            assert_eq!(messages, ["已還原完整資料庫", "校時成功"]);
         } else {
             assert_eq!(messages, ["已還原完整資料庫"]);
         }

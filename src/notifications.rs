@@ -1,121 +1,85 @@
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-const STATUS_DURATION: Duration = Duration::from_secs(3);
-const WARNING_DURATION: Duration = Duration::from_secs(5);
-const MAX_WARNINGS: usize = 32;
+const DISPLAY_TIME: Duration = Duration::from_secs(5);
+const MAX_VISIBLE: usize = 3;
 
 struct Message {
     text: String,
+    sync: bool,
     remaining: Duration,
     visible_since: Option<Instant>,
 }
 
-impl Message {
-    fn new(text: String, duration: Duration) -> Self {
-        Self {
-            text,
-            remaining: duration,
-            visible_since: None,
-        }
-    }
-
-    fn pause(&mut self, now: Instant) {
-        if let Some(since) = self.visible_since.take() {
-            self.remaining = self
-                .remaining
-                .saturating_sub(now.saturating_duration_since(since));
-        }
-    }
-}
-
-/// Transient updates may replace each other. Warnings and retained status keep
-/// their display time even when another update arrives.
-/// Call `visible_for` only when painting, and `pause` when hiding the notification UI.
+/// Oldest at the top, newest at the bottom. There is no waiting queue.
 #[derive(Default)]
 pub struct Notifications {
-    status: Option<Message>,
-    retained_status: Option<Message>,
-    warnings: VecDeque<Message>,
+    messages: Vec<Message>,
 }
 
 impl Notifications {
     pub fn status(&mut self, text: impl Into<String>) {
-        // A save finishing behind a warning must not appear later as a stale toast.
-        if self.warnings.is_empty() {
-            self.status = Some(Message::new(text.into(), STATUS_DURATION));
-        }
-    }
-
-    pub fn sync(&mut self, text: impl Into<String>) {
-        self.clear_status();
-        self.retained_status = Some(Message::new(text.into(), STATUS_DURATION));
+        self.push(text.into(), false);
     }
 
     pub fn warning(&mut self, text: impl Into<String>) {
-        self.clear_status();
         let text = text.into();
-        if self.warnings.iter().any(|message| message.text == text) {
-            return;
+        if !self.messages.iter().any(|message| message.text == text) {
+            self.push(text, false);
         }
-        if self.warnings.len() == MAX_WARNINGS {
-            // Keep the current warning and evict the oldest waiting one.
-            self.warnings.remove(1);
-        }
-        self.warnings
-            .push_back(Message::new(text, WARNING_DURATION));
     }
 
-    pub fn clear_status(&mut self) {
-        self.status = None;
+    /// A manual retry supersedes the previous result, including a failure.
+    pub fn sync(&mut self, text: impl Into<String>) {
+        self.clear_sync();
+        self.push(text.into(), true);
     }
 
     pub fn clear_sync(&mut self) {
-        self.retained_status = None;
+        self.messages.retain(|message| !message.sync);
     }
 
-    /// Return the text and the delay until it needs to be removed or replaced.
-    pub fn visible_for(&mut self, now: Instant) -> Option<(&str, Duration)> {
+    fn push(&mut self, text: String, sync: bool) {
+        self.messages.retain(|message| message.text != text);
+        if self.messages.len() == MAX_VISIBLE {
+            self.messages.remove(0);
+        }
+        self.messages.push(Message {
+            text,
+            sync,
+            remaining: DISPLAY_TIME,
+            visible_since: None,
+        });
+    }
+
+    /// Only time spent on screen counts. The oldest message expires first.
+    pub fn visible_for(
+        &mut self,
+        now: Instant,
+    ) -> Option<(impl DoubleEndedIterator<Item = &str>, Duration)> {
         self.pause(now);
-        let message = self
-            .warnings
-            .front_mut()
-            .or(self.retained_status.as_mut())
-            .or(self.status.as_mut())?;
-        message.visible_since = Some(now);
-        Some((&message.text, message.remaining))
+        let remaining = self.messages.first()?.remaining;
+        for message in &mut self.messages {
+            message.visible_since = Some(now);
+        }
+        Some((self.messages.iter().map(|m| m.text.as_str()), remaining))
+    }
+
+    pub fn pause(&mut self, now: Instant) {
+        self.messages.retain_mut(|message| {
+            if let Some(since) = message.visible_since.take() {
+                message.remaining = message
+                    .remaining
+                    .saturating_sub(now.saturating_duration_since(since));
+            }
+            !message.remaining.is_zero()
+        });
     }
 
     #[cfg(test)]
     pub fn visible(&mut self, now: Instant) -> Vec<&str> {
         self.visible_for(now)
-            .into_iter()
-            .map(|(text, _)| text)
-            .collect()
-    }
-
-    /// Freeze the remaining display time before a hidden/minimized UI stops
-    /// painting. Repeated calls while already paused do not consume time.
-    pub fn pause(&mut self, now: Instant) {
-        if let Some(message) = self.warnings.front_mut() {
-            message.pause(now);
-            if message.remaining.is_zero() {
-                self.warnings.pop_front();
-            }
-        }
-        for status in [&mut self.retained_status, &mut self.status] {
-            if let Some(message) = status {
-                message.pause(now);
-                if message.remaining.is_zero() {
-                    *status = None;
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub fn pending_warning_count(&self) -> usize {
-        self.warnings.len()
+            .map(|(messages, _)| messages.collect())
+            .unwrap_or_default()
     }
 }
 
@@ -124,99 +88,97 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_starts_when_painted_and_replacement_receives_its_own_interval() {
-        let now = Instant::now();
+    fn messages_start_when_painted_and_expire_independently() {
         let mut notifications = Notifications::default();
-        notifications.status("Saving");
-        let first_paint = now + Duration::from_secs(60);
-        assert_eq!(notifications.visible(first_paint), ["Saving"]);
-        assert_eq!(
-            notifications.visible(first_paint + Duration::from_secs(2)),
-            ["Saving"]
-        );
+        notifications.status("Copied");
+        let first = Instant::now() + Duration::from_secs(60);
+        assert_eq!(notifications.visible(first), ["Copied"]);
         notifications.status("Saved");
-        let next_paint = first_paint + Duration::from_secs(20);
-        assert_eq!(notifications.visible(next_paint), ["Saved"]);
+        let second = first + Duration::from_secs(2);
+        assert_eq!(notifications.visible(second), ["Copied", "Saved"]);
         assert_eq!(
-            notifications.visible(next_paint + Duration::from_millis(2999)),
+            notifications.visible(first + Duration::from_secs(5)),
             ["Saved"]
         );
         assert!(
             notifications
-                .visible(next_paint + Duration::from_secs(3))
+                .visible(second + Duration::from_secs(5))
                 .is_empty()
         );
     }
 
     #[test]
-    fn warning_preempts_status_and_cannot_be_replaced_or_cleared_by_saving() {
+    fn new_messages_evict_only_the_oldest_regardless_of_warning_or_status() {
         let now = Instant::now();
         let mut notifications = Notifications::default();
-        notifications.status("Saving");
-        assert_eq!(notifications.visible(now), ["Saving"]);
-        notifications.warning("Time changed; using local time");
+        notifications.warning("First");
+        notifications.status("Copied");
+        notifications.warning("Time changed");
         assert_eq!(
             notifications.visible(now),
-            ["Time changed; using local time"]
+            ["First", "Copied", "Time changed"]
         );
         notifications.status("Saved");
-        notifications.clear_status();
         assert_eq!(
-            notifications.visible(now + Duration::from_millis(4999)),
-            ["Time changed; using local time"]
+            notifications.visible(now),
+            ["Copied", "Time changed", "Saved"]
+        );
+        notifications.warning("Last");
+        assert_eq!(
+            notifications.visible(now),
+            ["Time changed", "Saved", "Last"]
         );
         assert!(
             notifications
                 .visible(now + Duration::from_secs(5))
                 .is_empty()
         );
-        assert_eq!(notifications.pending_warning_count(), 0);
     }
 
     #[test]
-    fn hiding_pauses_active_warning_without_starting_the_next_one() {
+    fn hiding_pauses_all_visible_warnings() {
         let now = Instant::now();
         let mut notifications = Notifications::default();
         notifications.warning("First");
         notifications.warning("Second");
-        assert_eq!(notifications.visible(now), ["First"]);
+        assert_eq!(notifications.visible(now), ["First", "Second"]);
         notifications.pause(now + Duration::from_secs(2));
         notifications.pause(now + Duration::from_secs(60));
         let resumed = now + Duration::from_secs(120);
-        assert_eq!(notifications.visible(resumed), ["First"]);
+        assert_eq!(notifications.visible(resumed), ["First", "Second"]);
         assert_eq!(
             notifications.visible(resumed + Duration::from_millis(2999)),
-            ["First"]
-        );
-        assert_eq!(
-            notifications.visible(resumed + Duration::from_secs(3)),
-            ["Second"]
+            ["First", "Second"]
         );
         assert!(
             notifications
-                .visible(resumed + Duration::from_secs(8))
+                .visible(resumed + Duration::from_secs(3))
                 .is_empty()
         );
     }
 
     #[test]
-    fn hiding_also_pauses_status_and_clearing_only_removes_status() {
+    fn hiding_pauses_status_and_sync_updates_only_replace_sync() {
         let now = Instant::now();
         let mut notifications = Notifications::default();
+        notifications.sync("Failed");
         notifications.status("Saved");
-        assert_eq!(notifications.visible(now), ["Saved"]);
+        assert_eq!(notifications.visible(now), ["Failed", "Saved"]);
         notifications.pause(now + Duration::from_secs(1));
         let resumed = now + Duration::from_secs(60);
+        assert_eq!(notifications.visible(resumed), ["Failed", "Saved"]);
+        notifications.sync("Syncing");
+        assert_eq!(notifications.visible(resumed), ["Saved", "Syncing"]);
+        notifications.clear_sync();
         assert_eq!(notifications.visible(resumed), ["Saved"]);
+        notifications.sync("Synced");
         assert_eq!(
-            notifications.visible(resumed + Duration::from_millis(1999)),
-            ["Saved"]
+            notifications.visible(resumed + Duration::from_millis(3999)),
+            ["Saved", "Synced"]
         );
-        notifications.clear_status();
-        assert!(
-            notifications
-                .visible(resumed + Duration::from_secs(2))
-                .is_empty()
+        assert_eq!(
+            notifications.visible(resumed + Duration::from_secs(4)),
+            ["Synced"]
         );
     }
 
@@ -228,19 +190,18 @@ mod tests {
         notifications.warning("Second");
         notifications.warning("First");
         notifications.warning("Second");
-        assert_eq!(notifications.pending_warning_count(), 2);
-        assert_eq!(notifications.visible(now), ["First"]);
+        assert_eq!(notifications.visible(now), ["First", "Second"]);
         assert_eq!(
             notifications.visible(now + Duration::from_secs(4)),
-            ["First"]
+            ["First", "Second"]
         );
         notifications.warning("First");
-        assert_eq!(
-            notifications.visible(now + Duration::from_secs(5)),
-            ["Second"]
+        assert!(
+            notifications
+                .visible(now + Duration::from_secs(5))
+                .is_empty()
         );
         notifications.warning("First");
-        assert_eq!(notifications.pending_warning_count(), 2);
         assert_eq!(
             notifications.visible(now + Duration::from_secs(10)),
             ["First"]
