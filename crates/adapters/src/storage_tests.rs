@@ -9,6 +9,7 @@ impl Repository {
         assert_eq!(current, AcknowledgedPrimary::new(expected, current.stamp));
         let bytes = native::encode(expected).unwrap();
         assert_eq!(current.stamp.hash[..], Sha256::digest(&*bytes)[..]);
+        assert_eq!(current.stamp.size, bytes.len());
     }
 
     pub(super) fn commit_checked(&mut self, candidate: &VaultSnapshot) -> VaultSnapshot {
@@ -67,6 +68,59 @@ fn prepare_save(repo: &mut Repository, existing: bool) -> VaultSnapshot {
     } else {
         empty()
     }
+}
+
+#[test]
+fn opening_and_recovering_use_the_actual_size_including_bom_and_whitespace() {
+    let dir = TestDirectory::new();
+    let original = empty();
+    let mut bytes = b"\xef\xbb\xbf".to_vec();
+    bytes.extend_from_slice(&native::encode(&original).unwrap());
+    for size in [GROWTH_LIMIT - 1, GROWTH_LIMIT, native::MAX_FILE - 1] {
+        bytes.resize(size - 2, b' ');
+        bytes.extend_from_slice(b"\r\n");
+        if size == GROWTH_LIMIT {
+            fs::remove_file(dir.vault()).unwrap();
+            let rollback = dir
+                .0
+                .join(format!(".BNAuth.bnauth.{}.rollback", Uuid::new_v4()));
+            fs::write(&rollback, &bytes).unwrap();
+            // Same revision but a different size. The rollback must win.
+            fs::write(
+                rollback.with_extension("recovery"),
+                native::encode(&empty()).unwrap(),
+            )
+            .unwrap();
+        } else {
+            fs::write(dir.vault(), &bytes).unwrap();
+        }
+        let (repo, loaded) = Repository::open(dir.vault()).unwrap();
+        assert_eq!(loaded.as_ref(), Some(&original));
+        assert_eq!(repo.is_growth_limited(), size >= GROWTH_LIMIT);
+        assert!(!repo.is_read_only());
+        assert_eq!(repo.current.unwrap().stamp.size, size);
+    }
+}
+
+#[test]
+fn failed_deletion_preserves_the_growth_limit_until_retry_succeeds() {
+    let dir = TestDirectory::new();
+    let original = snapshot_with_record_and_clock();
+    let mut bytes = native::encode(&original).unwrap();
+    bytes.resize(GROWTH_LIMIT + 1, b' ');
+    fs::write(dir.vault(), &bytes).unwrap();
+    let (mut repo, loaded) = Repository::open(dir.vault()).unwrap();
+    let mut candidate = loaded.unwrap();
+    candidate.authenticators.clear();
+    candidate.group_memberships.clear();
+    repo.fault = Some(Fault::At(FaultPoint::BeforeReplace));
+    assert!(repo.commit(&candidate).is_err());
+    assert!(repo.is_growth_limited() && !repo.is_read_only());
+    assert_eq!(fs::read(dir.vault()).unwrap(), bytes.as_slice());
+
+    repo.fault = None;
+    repo.commit_checked(&candidate);
+    assert!(!repo.is_growth_limited() && !repo.is_read_only());
 }
 
 #[test]

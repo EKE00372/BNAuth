@@ -36,6 +36,7 @@ impl Repository for DiskRepository {
             cleanup_required: self.0.cleanup_required(),
             blocked: self.0.is_blocked(),
             read_only: self.0.is_read_only(),
+            growth_limited: self.0.is_growth_limited(),
         }
     }
 
@@ -444,7 +445,7 @@ pub struct RuntimeState {
 
 impl RuntimeState {
     pub(crate) fn vault_for_add(&self) -> Result<&VaultSnapshot, &'static str> {
-        if !self.app.repository_state.allows_writes() {
+        if !self.app.repository_state.allows_growth() {
             return Err("目前無法新增驗證器。");
         }
         if self.app.phase != bnauth_app::Phase::Ready || self.app.shows_save_status() {

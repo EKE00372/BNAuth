@@ -165,6 +165,45 @@ fn remove_or_edit_prunes_only_rows_leaving_the_visible_selection_after_save() {
 }
 
 #[test]
+fn restricted_vault_allows_removal_but_blocks_edit_copy_and_move() {
+    let mut ui = two_selected(false);
+    let target = ui.submit_group("空白目標");
+    wait_runtime(&mut ui);
+    let outside = Pos2::new(20.0, NORMAL_SIZE.y / 2.0);
+    for limited in [false, true] {
+        ui.app.runtime.app.repository_state.growth_limited = limited;
+        advance_visible(&mut ui, 2);
+        assert!(ui.points(READ_ONLY_UPDATE_NOTICE).is_empty());
+        assert_eq!(ui.app.selected.len(), 2);
+        click_label(&mut ui, "移動");
+        assert_eq!(egui::Popup::is_any_open(&ui.ctx), !limited);
+        assert_eq!(ui.points("空白目標    0").is_empty(), limited);
+        if !limited {
+            click_visible(&mut ui, outside);
+        }
+        for action in ["移動至分組", "複製到分組"] {
+            open_first_row(&mut ui);
+            hover_submenu(&mut ui, action);
+            assert_eq!(ui.points("空白目標    0").is_empty(), limited, "{action}");
+            assert!(ui.points("常用    1").is_empty(), "{action}");
+            click_visible(&mut ui, outside);
+        }
+    }
+    open_first_row(&mut ui);
+    click_label(&mut ui, "編輯");
+    assert!(ui.app.dialog.is_none());
+    if !egui::Popup::is_any_open(&ui.ctx) {
+        open_first_row(&mut ui);
+    }
+    click_label(&mut ui, "從分組移除");
+    wait_runtime(&mut ui);
+    assert_eq!(ui.app.model.group_count(ui.app.model.default_group()), 1);
+    assert_eq!(ui.app.model.group_count(ui.app.model.groups[1].id), 1);
+    assert_eq!(ui.app.model.group_count(target), 0);
+    assert_eq!(ui.app.model.entries.len(), 2);
+}
+
+#[test]
 fn reload_reconciles_selection_with_the_confirmed_database() {
     for search in [true, false] {
         let mut ui = two_selected(search);

@@ -139,6 +139,9 @@ fn read_only_exports_use_committed_memberships_without_saving() {
     }
     ui.use_memory_vault(source.clone());
     ui.app.runtime.path = directory.join("BNAuth.bnauth");
+    ui.app.runtime.app.repository_state.growth_limited = true;
+    ui.app.open_group_import(&ui.ctx);
+    assert!(ui.app.dialog.is_none());
     ui.app.open_full_restore(&ui.ctx);
     assert!(matches!(ui.app.dialog, Some(Dialog::FullRestore(_))));
     ui.app.dialog = None;

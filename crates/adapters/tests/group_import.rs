@@ -4,7 +4,9 @@ use bnauth_adapters::{
     native,
     storage::Repository,
 };
-use bnauth_core::{Group, GroupMembership, Secret, Uuid, VaultSnapshot, prepare_group_import};
+use bnauth_core::{
+    ErrorCode, Group, GroupMembership, Secret, Uuid, VaultSnapshot, prepare_group_import,
+};
 use common::{CODES, Directory, sample};
 use std::fs;
 
@@ -117,7 +119,7 @@ fn full_working_file_is_rejected_as_group_backup_without_touching_the_source() {
 }
 
 #[test]
-fn imported_vault_reopens_at_32_mib_and_rejects_larger_files() {
+fn imported_vault_reopens_read_only_at_32_mib_and_rejects_larger_files() {
     let directory = Directory::new();
     let primary = directory.vault();
     let backup = source();
@@ -145,9 +147,14 @@ fn imported_vault_reopens_at_32_mib_and_rejects_larger_files() {
     let output = destination.vault();
     export_file::write(&output, &bytes, Format::Full, Some(&primary)).unwrap();
     assert_eq!(native::read_full(&output).unwrap(), saved);
-    let (reopened, loaded) = Repository::open(output.clone()).unwrap();
+    let (mut reopened, loaded) = Repository::open(output.clone()).unwrap();
     assert_eq!(loaded.as_ref(), Some(&saved));
     assert!(!fs::metadata(&output).unwrap().permissions().readonly());
+    assert!(reopened.is_read_only() && reopened.is_growth_limited());
+    assert_eq!(
+        reopened.commit(&saved).unwrap_err(),
+        ErrorCode::PermissionDenied.notice().to_string()
+    );
     drop(reopened);
 
     bytes.push(b' ');

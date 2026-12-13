@@ -43,6 +43,87 @@ fn receive(ui: &mut GroupUi, tx: SyncReply, sample: SyncSample) {
 }
 
 #[test]
+fn acknowledged_import_starts_auto_sync_at_31_mib_but_not_at_32_mib() {
+    use super::lifecycle_ui_tests::interactive_frame;
+    for read_only in [false, true] {
+        let (mut ui, control) = ready(false, 0);
+        ui.open(Dialog::Import(Box::new(import_draft(ui.app.group))));
+        ui.click(ui.point("預覽匯入"));
+        ui.click(ui.point("確認"));
+        assert!(ui.app.runtime.app.saving);
+        // The disk repository returns the new primary's size state only after verification.
+        *control.state() = bnauth_app::RepositoryState {
+            growth_limited: true,
+            read_only,
+            ..Default::default()
+        };
+        control.release();
+        wait_runtime(&mut ui);
+        assert_eq!(ui.app.model.entries.len(), 1);
+        assert_eq!(ui.current().revision, 1);
+        assert!(!ui.app.runtime.app.repository_state.allows_growth());
+        assert_eq!(ui.app.runtime.sync_requests, usize::from(!read_only));
+        interactive_frame(&mut ui, Vec::new());
+        assert_eq!(!ui.points(READ_ONLY_UPDATE_NOTICE).is_empty(), read_only);
+        assert_eq!(!ui.points("重新讀取").is_empty(), read_only);
+        if read_only {
+            ui.app.begin_time_sync();
+            assert_eq!(ui.app.runtime.sync_requests, 0);
+            ui.app.runtime.close_requested = true;
+            ui.app.poll_runtime(&ui.ctx);
+            assert!(!ui.app.runtime.close_blocked());
+        }
+        assert_eq!(control.commits(), 1);
+    }
+}
+
+#[test]
+fn restore_at_32_mib_keeps_the_saved_clock_and_drops_a_late_manual_reply() {
+    for reply_during_save in [false, true] {
+        let (mut ui, control, original, _) = with_saved_clock(false);
+        let sender = ui.start_manual_sync();
+        let mut source = full_restore_ui_tests::source();
+        let restored_clock = sample(250).record;
+        source.service_time_sync.battlenet = Some(restored_clock.clone());
+        full_restore_ui_tests::load_preview(&mut ui, &source);
+        ui.click(ui.point("我已知曉目前資料將被全部取代。"));
+        ui.click(ui.point("還原"));
+        assert!(ui.app.runtime.app.saving);
+        let expected = ui.assert_pending_restore(&original, source);
+        if reply_during_save {
+            sender.send(Ok(sample(900))).unwrap();
+            ui.app.poll_runtime(&ui.ctx);
+            assert!(ui.app.runtime.pending_clock_record.is_some());
+        }
+        *control.state() = bnauth_app::RepositoryState {
+            growth_limited: true,
+            read_only: true,
+            ..Default::default()
+        };
+        control.release();
+        wait_runtime(&mut ui);
+        if !reply_during_save {
+            assert!(sender.send(Ok(sample(900))).is_err());
+        }
+        ui.app.poll_runtime(&ui.ctx);
+        let runtime = &ui.app.runtime;
+        ui.assert_committed(expected);
+        assert_eq!(runtime.clock.last_success(), Some(&restored_clock));
+        assert_eq!(runtime.sync_requests, 1);
+        assert!(runtime.sync_rx.is_none() && runtime.pending_clock_record.is_none());
+        assert!(runtime.clock_save_inflight.is_none() && !runtime.app.has_pending());
+        assert_eq!(
+            ui.app.notifications.visible(Instant::now()),
+            ["已還原完整資料庫"]
+        );
+        ui.app.runtime.close_requested = true;
+        ui.app.poll_runtime(&ui.ctx);
+        assert!(!ui.app.runtime.close_blocked());
+        assert_eq!(control.commits(), 1);
+    }
+}
+
+#[test]
 fn manual_calibration_joins_an_active_automatic_request_and_saves_once() {
     let (mut ui, control) = ready(false, 0);
     let original = ui.current().clone();
@@ -86,6 +167,8 @@ fn a_failed_clock_save_keeps_the_sample_and_retry_saves_it_without_another_netwo
         let (mut ui, control) = ready(true, 1);
         let original = ui.current().clone();
         let reply = ui.start_manual_sync();
+        // A read-only attribute set after opening causes a failed save, not a
+        // successful transition to a primary that has reached its size limit.
         control.state().read_only = became_read_only;
         let fresh = sample(2345);
         let expected = fresh.record.clone();

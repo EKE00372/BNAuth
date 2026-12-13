@@ -15,6 +15,7 @@ pub struct RepositoryState {
     pub cleanup_required: bool,
     pub blocked: bool,
     pub read_only: bool,
+    pub growth_limited: bool,
 }
 impl RepositoryState {
     pub fn needs_attention(self) -> bool {
@@ -23,6 +24,10 @@ impl RepositoryState {
 
     pub fn allows_writes(self) -> bool {
         !self.read_only && !self.needs_attention()
+    }
+
+    pub fn allows_growth(&self) -> bool {
+        self.allows_writes() && !self.growth_limited
     }
 }
 pub trait Repository {
@@ -382,6 +387,7 @@ mod tests {
     pub(super) struct Behavior {
         fail_open: bool,
         pub(super) fail_commit: Option<RepositoryState>,
+        pub(super) limit_after_save: bool,
         state: RepositoryState,
         pub(super) commits: Vec<VaultSnapshot>,
         cleanups: usize,
@@ -395,6 +401,7 @@ mod tests {
                 behavior.state = state;
                 return Err("injected disk failure".into());
             }
+            behavior.state.growth_limited = behavior.limit_after_save;
             let mut snapshot = candidate.clone();
             snapshot.revision += 1;
             Ok(CommitOutcome {

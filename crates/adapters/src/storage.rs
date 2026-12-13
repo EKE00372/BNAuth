@@ -15,6 +15,8 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+const GROWTH_LIMIT: usize = 31 * 1024 * 1024;
+
 #[derive(Debug)]
 pub struct CommitOutcome {
     pub snapshot: VaultSnapshot,
@@ -35,6 +37,7 @@ struct GuardedFileInfo {
 struct FileStamp {
     identity: FileIdentity,
     hash: [u8; 32],
+    size: usize,
 }
 
 // The UI owns the decoded vault. The header checks candidate revisions and the
@@ -97,6 +100,7 @@ fn inspect_open(file: &mut File) -> Result<(Zeroizing<Vec<u8>>, FileStamp), Stri
     let stamp = FileStamp {
         identity: info.identity,
         hash: Sha256::digest(&*bytes).into(),
+        size: bytes.len(),
     };
     Ok((bytes, stamp))
 }
@@ -281,7 +285,17 @@ impl Repository {
         self.blocked
     }
     pub fn is_read_only(&self) -> bool {
-        self.write_access_denied || self.primary_read_only
+        self.write_access_denied
+            || self.primary_read_only
+            || self
+                .current
+                .is_some_and(|file| file.stamp.size == native::MAX_FILE)
+    }
+    /// Only the verified primary controls which operations can start. A failed
+    /// save, a retained draft or the size of a backup cannot change this state.
+    pub fn is_growth_limited(&self) -> bool {
+        self.current
+            .is_some_and(|file| file.stamp.size >= GROWTH_LIMIT)
     }
 
     /// Candidate uses the last committed revision. This method owns revision advancement.

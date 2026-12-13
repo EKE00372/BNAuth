@@ -146,6 +146,7 @@ fn minimum_window_search_and_list_shortcuts_respect_focus_and_write_access() {
         let (mut ui, commits) = ready_ui("搜尋文字", "");
         let before = ui.app.model.snapshot();
         let token = ui.app.model.change_token();
+        ui.app.runtime.app.repository_state.growth_limited = true;
         ui.app.runtime.app.repository_state.read_only = read_only;
         for _ in 0..3 {
             frame(&mut ui, Vec::new());

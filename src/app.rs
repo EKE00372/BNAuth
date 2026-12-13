@@ -48,6 +48,7 @@ const ROW_HEIGHT: f32 = 68.0;
 const GROUP_TARGET_HEIGHT: f32 = 32.0;
 const FOOTER_HEIGHT: f32 = 44.0;
 const EDIT_ENTRY_TITLE: &str = "編輯";
+const GROWTH_LIMIT_NOTICE: &str = "設定檔已達 31 MiB。";
 
 #[cfg(test)]
 #[path = "group_ui_tests.rs"]
@@ -335,6 +336,15 @@ impl BnAuthApp {
         let state = self.runtime.app.repository_state;
         if (!state.allows_writes() && dialog.requires_writable_settings())
             || (matches!(dialog, Dialog::Groups { .. }) && self.searching())
+            || (!state.allows_growth()
+                && matches!(
+                    dialog,
+                    Dialog::Import(_)
+                        | Dialog::EmailRecovery(_)
+                        | Dialog::CreateBind(_)
+                        | Dialog::GroupImport(_)
+                        | Dialog::Edit { .. }
+                ))
         {
             return;
         }
@@ -452,7 +462,7 @@ impl BnAuthApp {
     }
 
     fn group_menu(&mut self, ui: &mut egui::Ui, transfer: GroupTransfer) {
-        if !self.runtime.app.repository_state.allows_writes() || self.searching() {
+        if !self.runtime.app.repository_state.allows_growth() || self.searching() {
             return;
         }
         let mut excluded = HashSet::new();
@@ -601,7 +611,7 @@ impl BnAuthApp {
         if response.contains_pointer()
             && let Some(entry) = self.dragged_entry()
         {
-            if !self.runtime.app.repository_state.allows_writes()
+            if !self.runtime.app.repository_state.allows_growth()
                 || entry.memberships.contains_key(&group)
             {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::NoDrop);
@@ -1027,7 +1037,10 @@ impl BnAuthApp {
             let more = icon_button(ui, Icon::More).on_hover_text("更多操作");
             egui::Popup::menu(&more).show(|ui| {
                 if ui
-                    .add_enabled(writable, egui::Button::new(EDIT_ENTRY_TITLE))
+                    .add_enabled(
+                        self.runtime.app.repository_state.allows_growth(),
+                        egui::Button::new(EDIT_ENTRY_TITLE),
+                    )
                     .clicked()
                 {
                     self.edit(ui.ctx(), Some(entry_id));
@@ -1035,7 +1048,8 @@ impl BnAuthApp {
                 }
                 if !searching {
                     let count = self.model.entries[model_index].memberships.len();
-                    let available = writable && count < self.model.groups.len();
+                    let available = self.runtime.app.repository_state.allows_growth()
+                        && count < self.model.groups.len();
                     ui.add_enabled_ui(available, |ui| {
                         ui.menu_button("移動至分組", |ui| {
                             self.group_menu(ui, GroupTransfer::Move(model_index))
@@ -1235,7 +1249,7 @@ impl BnAuthApp {
                                         .size(12.0),
                                 );
                                 if !self.searching() {
-                                    let enabled = writable
+                                    let enabled = self.runtime.app.repository_state.allows_growth()
                                         && self.model.groups.len() > 1
                                         && (self.selected.len() > 1
                                             || self
@@ -1283,17 +1297,22 @@ impl BnAuthApp {
                             }
                         },
                     );
+                    let can_add = self.runtime.app.repository_state.allows_growth();
                     let label = egui::RichText::new("＋ 新增");
-                    let button = if writable {
+                    let button = if can_add {
                         egui::Button::new(label.color(ON_ACCENT)).fill(BLUE)
                     } else {
                         egui::Button::new(label)
                     };
                     let add = ui
-                        .add_enabled_ui(writable, |ui| ui.add_sized([add_width, 32.0], button))
+                        .add_enabled_ui(can_add, |ui| ui.add_sized([add_width, 32.0], button))
                         .inner
-                        .on_disabled_hover_text(READ_ONLY_UPDATE_NOTICE);
-                    if writable {
+                        .on_disabled_hover_text(if writable {
+                            GROWTH_LIMIT_NOTICE
+                        } else {
+                            READ_ONLY_UPDATE_NOTICE
+                        });
+                    if can_add {
                         let menu = egui::Popup::menu(&add);
                         menu.align(egui::emath::RectAlign::TOP_END).show(|ui| {
                             if ui.button("從密鑰恢復").clicked() {
@@ -1458,6 +1477,7 @@ impl BnAuthApp {
                                 .size(12.0)
                                 .color(MUTED),
                         );
+                        let can_grow = self.runtime.app.repository_state.allows_growth();
                         if rename.is_some()
                             && ui.input_mut(|i| {
                                 i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
@@ -1519,10 +1539,15 @@ impl BnAuthApp {
                                                 )
                                                 .on_hover_text(if g.is_ungrouped {
                                                     format!("{label}\n系統分組，不能改名或刪除")
+                                                } else if !can_grow {
+                                                    label.clone()
                                                 } else {
                                                     format!("{label}\n雙擊名稱以改名")
                                                 });
-                                            if !g.is_ungrouped && group_name.double_clicked() {
+                                            if can_grow
+                                                && !g.is_ungrouped
+                                                && group_name.double_clicked()
+                                            {
                                                 group_action = Some(GroupAction::Rename(index));
                                             }
                                         }
@@ -1568,7 +1593,7 @@ impl BnAuthApp {
                             }
                         }
                         ui.separator();
-                        let add_group = ui.scope(|ui| {
+                        let add_group = ui.add_enabled_ui(can_grow, |ui| {
                             ui.label("新增分組");
                             let new_group = limited_edit::group_name(ui, name, None).response;
                             error.show_border(ui, &new_group, draft, name, None);

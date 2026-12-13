@@ -410,21 +410,24 @@ fn canceling_email_recovery_before_or_after_reply_allows_manual_recovery() {
 }
 
 #[test]
-fn add_menu_blocks_all_three_methods_for_read_only_vaults() {
-    let original = VaultSnapshot::new_empty();
-    let mut ui = ready(original.clone());
-    let (_sender, recoveries) = mock_reply(&mut ui);
-    let (_senders, bindings) = super::create_bind_ui_tests::mock_replies(&mut ui, 1);
-    ui.app.runtime.app.repository_state.read_only = true;
-    draw(&mut ui);
-    click(&mut ui, "＋ 新增");
-    assert!(ui.app.dialog.is_none());
-    assert!(ui.points("從密鑰恢復").is_empty());
-    assert!(ui.points("從 Email 恢復").is_empty());
-    assert!(ui.points("建立並綁定").is_empty());
-    assert_eq!((recoveries.get(), bindings.get()), (0, 0));
-    assert!(!ui.app.runtime.app.has_pending());
-    assert_eq!(ui.current(), &original);
+fn add_menu_blocks_all_three_methods_for_size_limited_and_read_only_vaults() {
+    for read_only in [false, true] {
+        let original = VaultSnapshot::new_empty();
+        let mut ui = ready(original.clone());
+        let (_sender, recoveries) = mock_reply(&mut ui);
+        let (_senders, bindings) = super::create_bind_ui_tests::mock_replies(&mut ui, 1);
+        ui.app.runtime.app.repository_state.read_only = read_only;
+        ui.app.runtime.app.repository_state.growth_limited = !read_only;
+        draw(&mut ui);
+        click(&mut ui, "＋ 新增");
+        assert!(ui.app.dialog.is_none());
+        assert!(ui.points("從密鑰恢復").is_empty());
+        assert!(ui.points("從 Email 恢復").is_empty());
+        assert!(ui.points("建立並綁定").is_empty());
+        assert_eq!((recoveries.get(), bindings.get()), (0, 0));
+        assert!(!ui.app.runtime.app.has_pending());
+        assert_eq!(ui.current(), &original);
+    }
 }
 
 #[test]

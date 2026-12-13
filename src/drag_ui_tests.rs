@@ -267,6 +267,19 @@ fn delete_on_mouse_release_cannot_reuse_selection_after_move_or_removal() {
 }
 
 #[test]
+fn size_limit_blocks_drag_to_another_tab_but_keeps_reorder_available() {
+    let (mut ui, commits) = drag_ui_with_shared_member(true);
+    ui.app.runtime.app.repository_state.growth_limited = true;
+    let before = ui.current().clone();
+    let token = ui.app.model.change_token();
+    reject_tab_drop(&mut ui, "Drag Target");
+    assert_no_writes(&mut ui, &commits, &before, token);
+
+    begin_drag(&mut ui, Primary, Modifiers::NONE);
+    finish_drag_and_assert_saved_once(&mut ui, &commits, &before, Target::Reorder);
+}
+
+#[test]
 fn search_disables_drag_reorder_and_tab_drop_for_shared_records() {
     let (mut ui, commits) = drag_ui_with_shared_member(true);
     let before = ui.current().clone();

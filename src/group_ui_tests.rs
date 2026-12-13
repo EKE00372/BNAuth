@@ -162,7 +162,7 @@ impl DiskVault {
         }));
         wait_runtime(&mut ui);
         assert_eq!(ui.app.runtime.app.current.as_deref(), Some(&self.original));
-        assert!(ui.app.runtime.app.repository_state.allows_writes());
+        assert!(ui.app.runtime.app.repository_state.allows_growth());
         for _ in 0..3 {
             draw(&mut ui);
         }
@@ -1012,6 +1012,37 @@ fn renaming_replaces_the_selection_and_truncates_paste_to_the_remaining_width() 
     ui.click(ui.point("套用"));
     wait_runtime(&mut ui);
     assert_eq!(ui.app.model.group_name(main), Some(exact.as_str()));
+}
+
+#[test]
+fn size_limited_vault_keeps_group_order_and_empty_deletion_available() {
+    let mut ui = GroupUi::new();
+    ui.app.runtime.app.repository_state.growth_limited = true;
+    ui.open(Dialog::groups(&ui.app.model));
+    let new_group = ui
+        .ctx
+        .read_response(DialogEditor::NewGroupName.id())
+        .unwrap();
+    assert!(!new_group.enabled());
+    ui.click(new_group.rect.center());
+    ui.type_text("不能新增");
+    ui.key(egui::Key::Enter);
+    assert_eq!(ui.group_draft().groups.len(), 5);
+    let order = ui.order();
+    let name = ui.group_point(order[1]);
+    ui.click(name);
+    ui.click(name);
+    assert!(matches!(
+        &ui.app.dialog,
+        Some(Dialog::Groups { rename: None, .. })
+    ));
+    ui.click(ui.action_point(order[1], "↓"));
+    ui.click(ui.action_point(order[4], "刪除"));
+    assert_eq!(ui.order(), [order[0], order[2], order[1], order[3]]);
+    ui.click(ui.point("套用"));
+    wait_runtime(&mut ui);
+    assert_eq!(ui.app.model.groups.len(), 4);
+    assert_eq!(ui.app.model.groups[1].id, order[2]);
 }
 
 #[test]

@@ -446,7 +446,14 @@ impl BnAuthApp {
                         if let Some(message) = notice {
                             self.notifications.status(message);
                         }
-                        sync_after_commit |= import.is_some();
+                        if runtime.app.repository_state.read_only {
+                            // This write reached 32 MiB. Cancel outstanding clock work only
+                            // after acknowledgement, preserving retry state on failure.
+                            load_clock = true;
+                            preserve_manual_clock = false;
+                        } else {
+                            sync_after_commit |= import.is_some();
+                        }
                         if let Some(saved) = runtime.clock_save_inflight.take()
                             && runtime
                                 .app

@@ -9,7 +9,7 @@ pub(super) use export_file::GROUP_IMPORT_TITLE as TITLE;
 impl BnAuthApp {
     pub(super) fn group_import_menu(&mut self, ui: &mut egui::Ui) {
         let state = self.runtime.app.repository_state;
-        let response = ui.add_enabled(state.allows_writes(), egui::Button::new(TITLE));
+        let response = ui.add_enabled(state.allows_growth(), egui::Button::new(TITLE));
         if !state.allows_writes() {
             response.on_disabled_hover_text(READ_ONLY_UPDATE_NOTICE);
         } else if response.clicked() {
@@ -151,7 +151,7 @@ impl BnAuthApp {
             ui.add_space(12.0);
             if ui
                 .add_enabled(
-                    !busy && self.runtime.app.repository_state.allows_writes(),
+                    !busy && self.runtime.app.repository_state.allows_growth(),
                     egui::Button::new(egui::RichText::new("匯入").color(ON_ACCENT)).fill(BLUE),
                 )
                 .clicked()
