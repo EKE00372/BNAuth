@@ -465,6 +465,7 @@ dependencies = [
  "bnauth-app",
  "bnauth-core",
  "eframe",
+ "miniz_oxide 0.9.1",
  "uuid",
  "windows-sys 0.61.2",
  "zeroize",

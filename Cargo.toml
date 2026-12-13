@@ -20,7 +20,11 @@ bnauth-app = { path = "crates/application" }
 bnauth-adapters = { path = "crates/adapters" }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1.8"
+miniz_oxide = "0.9"
 eframe = { version = "=0.37.0", default-features = false, features = ["glow", "clipboard", "accesskit", "links"] }
+
+[build-dependencies]
+miniz_oxide = "0.9"
 
 [profile.dev]
 debug = 0

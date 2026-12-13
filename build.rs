@@ -1,6 +1,22 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf, process::Command};
+
+fn read_asset(path: &str) -> Vec<u8> {
+    println!("cargo:rerun-if-changed={path}");
+    fs::read(path).unwrap_or_else(|error| panic!("cannot read {path}: {error}"))
+}
 
 fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let font = read_asset("assets/fonts/NowarSansTW-Regular.ttf");
+    let mut licenses = read_asset("LICENSE");
+    licenses.extend_from_slice(b"\n\n");
+    licenses.extend(read_asset("THIRD_PARTY_NOTICES.txt"));
+    for (name, bytes) in [("font.zlib", font), ("licenses.zlib", licenses)] {
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 9);
+        fs::write(out.join(name), compressed)
+            .unwrap_or_else(|error| panic!("cannot write {name}: {error}"));
+    }
+
     println!("cargo:rerun-if-changed=assets/icon/BNAuth.rc");
     println!("cargo:rerun-if-changed=assets/icon/BNAuth.ico");
 
@@ -11,7 +27,7 @@ fn main() {
     }
 
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let resource = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("BNAuth.res");
+    let resource = out.join("BNAuth.res");
     let output = Command::new("rc.exe")
         .current_dir(manifest.join("assets/icon"))
         .arg("/nologo")

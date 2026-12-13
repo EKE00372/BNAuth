@@ -221,18 +221,30 @@ fn configure_spacing(style: &mut egui::Style) {
     style.spacing.tooltip_width = 380.0;
 }
 
+fn unpack_asset(compressed: &[u8]) -> Vec<u8> {
+    let mut bytes = miniz_oxide::inflate::decompress_to_vec_zlib(compressed)
+        .expect("invalid bundled zlib asset");
+    bytes.shrink_to_fit();
+    bytes
+}
+
 pub(crate) static APP_FONTS: LazyLock<egui::FontDefinitions> = LazyLock::new(|| {
     let name = "Nowar Sans TW";
     let mut fonts = egui::FontDefinitions::empty();
-    fonts.font_data.insert(
-        name.into(),
-        egui::FontData::from_static(include_bytes!("../assets/fonts/NowarSansTW-Regular.ttf")).into(),
-    );
+    let data = unpack_asset(include_bytes!(concat!(env!("OUT_DIR"), "/font.zlib")));
+    fonts
+        .font_data
+        .insert(name.into(), egui::FontData::from_owned(data).into());
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         fonts.families.insert(family, vec![name.into()]);
     }
     fonts
 });
+
+fn bundled_licenses() -> String {
+    let data = unpack_asset(include_bytes!(concat!(env!("OUT_DIR"), "/licenses.zlib")));
+    String::from_utf8(data).expect("bundled licenses must be UTF-8")
+}
 
 impl BnAuthApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -1658,14 +1670,7 @@ impl BnAuthApp {
                             .on_hover_text("右鍵可複製完整授權")
                             .context_menu(|ui| {
                                 if ui.button("複製完整授權").clicked() {
-                                    ctx.copy_text(
-                                        concat!(
-                                            include_str!("../LICENSE"),
-                                            "\n\n",
-                                            include_str!("../THIRD_PARTY_NOTICES.txt")
-                                        )
-                                        .to_owned(),
-                                    );
+                                    ctx.copy_text(bundled_licenses());
                                     ui.close();
                                 }
                             });
