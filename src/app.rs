@@ -855,6 +855,10 @@ impl BnAuthApp {
         let focused = title_response.has_focus() || body_response.has_focus();
         let resp = (title_response | body_response).on_hover_text({
             let mut hint = entry.record.name.clone();
+            if !entry.record.alias.is_empty() {
+                hint.push_str("\n別名：");
+                hint.push_str(&entry.record.alias);
+            }
             if has_description {
                 hint.push('\n');
                 hint.push_str(&entry.record.description);
@@ -954,13 +958,37 @@ impl BnAuthApp {
             code_galley,
             code_color,
         );
-        let labels = Rect::from_min_max(
+        let mut labels = Rect::from_min_max(
             Pos2::new(code_right + 10.0, y - 12.0),
             Pos2::new(actions.left() - 8.0, y + 12.0),
         );
-        let group = group_label.filter(|_| labels.width() > 16.0).map(|label| {
-            single_line(&p, &label, 11.0, MUTED, labels.width())
+        let alias = (!entry.record.alias.is_empty() && labels.width() > 0.0).then(|| {
+            p.layout_no_wrap(
+                entry.record.alias.clone(),
+                FontId::proportional(16.0),
+                NAME_COLOR,
+            )
         });
+        let group = group_label.filter(|_| labels.width() > 16.0).map(|label| {
+            // Share the space when both labels are long, otherwise let the longer one expand.
+            let reserved = alias
+                .as_ref()
+                .map_or(0.0, |a| (a.size().x + 8.0).min(labels.width() * 0.5));
+            single_line(&p, &label, 11.0, MUTED, labels.width() - reserved)
+        });
+        if let Some(alias) = alias {
+            let mut alias_rect = labels;
+            if let Some(group) = &group {
+                alias_rect.min.x += group.size().x + 8.0;
+            }
+            let x = alias_rect.right() - alias.size().x;
+            p.with_clip_rect(alias_rect).galley(
+                Pos2::new(x, y - alias.size().y / 2.0),
+                alias,
+                NAME_COLOR,
+            );
+            labels.max.x = x.max(alias_rect.left()) - 8.0;
+        }
         if let Some(group) = group {
             p.with_clip_rect(labels).galley(
                 Pos2::new(labels.right() - group.size().x, y - group.size().y / 2.0),

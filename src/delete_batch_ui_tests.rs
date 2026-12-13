@@ -104,7 +104,7 @@ fn shared_records_are_counted_once_and_search_deletion_removes_all_memberships()
         frame(&mut ui, Vec::new());
     }
     let survivors = [2, 4, 995].map(|row| vault.authenticators[row].id);
-    click(&mut ui, "Row 0000");
+    click(&mut ui, "SharedA");
     frame(&mut ui, Vec::new());
     click(&mut ui, "刪除");
     assert_eq!(ui.points("刪除後，此驗證器會從所有分組中移除。").len(), 1);
@@ -117,7 +117,7 @@ fn shared_records_are_counted_once_and_search_deletion_removes_all_memberships()
     frame(&mut ui, vec![egui::Event::Text("sHaReD".into())]);
     assert!(ui.app.selected.is_empty());
     assert_eq!(ui.app.visible_ids(), deleted);
-    click(&mut ui, "Row 0000");
+    click(&mut ui, "SharedA");
     press_key(&mut ui, egui::Key::A, egui::Modifiers::CTRL);
     assert_eq!(ui.app.selected, BTreeSet::from(deleted));
     assert_eq!(ui.points("已選 2").len(), 1);

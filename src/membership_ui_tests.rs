@@ -32,6 +32,61 @@ fn open_first_row(ui: &mut GroupUi) {
 }
 
 #[test]
+fn alias_grows_left_from_the_copy_button_in_lists_and_searches() {
+    let max_alias = format!("Shared{}", "長".repeat(bnauth_core::MAX_ALIAS_CHARS - 6));
+    for search in [false, true] {
+        let [short, long, clipped] = ["Shared", "Shared-A", &max_alias].map(|alias| {
+            let mut ui = two_selected_with_alias(search, alias);
+            let code = ui
+                .app
+                .otp_cache
+                .display(&ui.app.model.entries[0].record, ui.app.runtime.frame_time);
+            let text_rect = |label: &str| {
+                ui.shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => Some(
+                            t.galley
+                                .rect
+                                .translate(t.pos.to_vec2())
+                                .intersect(shape.clip_rect),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing text: {label}"))
+            };
+            let digits = text_rect(&code.formatted);
+            let alias = text_rect(alias);
+            let copy = ui
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.size() == Vec2::splat(32.0)
+                            && (r.rect.center().y - digits.center().y).abs() < 1.0 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("first action button in the code row");
+            assert!((alias.center().y - digits.center().y).abs() < 1.0);
+            assert!((copy.left() - alias.right() - 8.0).abs() < 1.0);
+            assert!(digits.right() < alias.left());
+            if search {
+                let groups = text_rect("預設／常用");
+                assert!(digits.right() < groups.left() && groups.right() < alias.left());
+            }
+            alias
+        });
+        assert!((short.right() - long.right()).abs() < 1.0);
+        assert!((long.right() - clipped.right()).abs() < 1.0);
+        assert!(short.left() > long.left());
+        assert!(clipped.width() >= long.width());
+    }
+}
+
+#[test]
 fn edit_prunes_only_rows_leaving_the_visible_selection_after_save() {
     for use_key in [false, true] {
         for retry in [false, true] {
