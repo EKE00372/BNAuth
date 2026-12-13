@@ -1,7 +1,10 @@
 //! Readable UTF-8 JSON working files with strict schema and size validation.
 use crate::{read_file_bytes, read_io_error};
-use bnauth_core::{AuthenticatorRecord, ErrorCode, Secret, Uuid, ValidatedBackup, VaultSnapshot};
-use serde::Serialize;
+use bnauth_core::{
+    Authenticator, AuthenticatorRecord, ErrorCode, Secret, ServiceTimeSync, Uuid, ValidatedBackup,
+    VaultSnapshot,
+};
+use serde::{Serialize, Serializer};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::{
@@ -57,6 +60,48 @@ pub fn encode_backup_from_validated(
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     snapshot.service_time_sync.validate()?;
     encode_validated(snapshot)
+}
+
+/// Stream nonempty aliases in file order.
+pub fn encode_aliases_from_validated(
+    authenticators: &[Authenticator],
+    service_time_sync: &ServiceTimeSync,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    #[derive(Serialize)]
+    struct AliasTable<'a> {
+        service_time_sync: &'a ServiceTimeSync,
+        #[serde(serialize_with = "serialize_aliases")]
+        authenticators: &'a [Authenticator],
+    }
+
+    service_time_sync.validate()?;
+    encode_validated(&AliasTable {
+        service_time_sync,
+        authenticators,
+    })
+}
+
+fn serialize_aliases<S: Serializer>(
+    records: &[Authenticator],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct AliasRow<'a> {
+        secret: &'a Secret,
+        name: &'a str,
+        alias: &'a str,
+    }
+
+    serializer.collect_seq(
+        records
+            .iter()
+            .filter(|record| !record.alias.is_empty())
+            .map(|record| AliasRow {
+                secret: &record.secret,
+                name: &record.name,
+                alias: &record.alias,
+            }),
+    )
 }
 
 pub fn encode_group(snapshot: &VaultSnapshot) -> Result<Zeroizing<Vec<u8>>, String> {

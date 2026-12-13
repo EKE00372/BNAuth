@@ -13,5 +13,6 @@
 
 # Authenticator data and interrupted storage transactions
 *.bnauth
+alias.json
 .BNAuth.bnauth.*
 .BNAuth-export-*.tmp

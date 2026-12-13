@@ -146,10 +146,28 @@ impl TabUi {
 #[test]
 fn tab_context_menu_supports_pointer_and_keyboard_without_changing_selection() {
     let mut ui = TabUi::new(600.0, 5);
+    ui.context_menu("待整理", None);
+    ui.click(ui.point("匯出別名資料表").unwrap());
+    assert!(ui.app.dialog.is_none());
+    ui.key(egui::Key::Escape, egui::Modifiers::NONE);
+    let mut vault = ui.app.model.snapshot();
+    vault.authenticators[1].alias = "另一筆".into();
+    ui.app.model = VaultModel::from_snapshot(&vault);
+    ui.app.runtime = crate::test_support::runtime(vault, 1_700_000_000_000);
     let selected = ui.app.model.entries[0].record.id;
     ui.app.selected.insert(selected);
     ui.app.query = "星港".into();
     let before = ui.app.runtime.app.current.clone();
+    ui.context_menu("待整理", None);
+    ui.click(ui.point("匯出別名資料表").unwrap());
+    let Some(Dialog::Export(form)) = ui.app.dialog.take() else {
+        panic!("Expected vault-wide alias export from an empty tab")
+    };
+    assert_eq!(
+        form.format(),
+        bnauth_adapters::export_file::Format::AliasJson
+    );
+    assert_eq!(ui.app.selected, BTreeSet::from([selected]));
     for group in ["待整理", "遊戲帳號"] {
         ui.context_menu(group, None);
         ui.click(ui.point("匯出此分組").unwrap());

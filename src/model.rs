@@ -229,6 +229,10 @@ impl VaultModel {
         Cow::Owned(names.collect::<Vec<_>>().join(separator))
     }
 
+    pub fn alias_count(&self) -> usize {
+        self.by_alias.len()
+    }
+
     pub fn alias_in_use(&self, alias: &str, except: Option<Uuid>) -> bool {
         self.by_alias
             .get(alias)

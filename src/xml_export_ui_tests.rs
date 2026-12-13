@@ -2,7 +2,12 @@ use super::*;
 use bnauth_adapters::export_file::Format;
 use std::{path::PathBuf, sync::mpsc};
 
-const FORMATS: [Format; 3] = [Format::WinAuth2Xml, Format::Group, Format::Full];
+const FORMATS: [Format; 4] = [
+    Format::WinAuth2Xml,
+    Format::Group,
+    Format::Full,
+    Format::AliasJson,
+];
 
 #[test]
 fn group_preview_counts_the_whole_saved_group_and_cancel_keeps_data_and_selection() {
@@ -112,7 +117,11 @@ fn export_directory() -> PathBuf {
 
 fn start_export(ui: &mut GroupUi, format: Format) {
     ui.advance(3);
-    assert_eq!(ui.points(&format!(".{}", format.extension())).len(), 1);
+    if format == Format::AliasJson {
+        assert!(ui.points("檔名").is_empty());
+    } else {
+        assert_eq!(ui.points(&format!(".{}", format.extension())).len(), 1);
+    }
     assert!(ui.app.runtime.export_job.is_none());
     ui.click(ui.point("匯出"));
     assert!(ui.app.runtime.export_job.is_some());
@@ -122,7 +131,11 @@ fn start_export(ui: &mut GroupUi, format: Format) {
 fn read_only_exports_use_committed_memberships_without_saving() {
     let directory = export_directory();
     let mut ui = GroupUi::new();
+    ui.app.runtime.path = directory.join("BNAuth.bnauth");
     ui.app.dialog = None;
+    ui.app.open_export(&ui.ctx, ExportTarget::Aliases);
+    assert!(ui.app.dialog.is_none(), "no aliases to export");
+
     let mut source = full_restore_ui_tests::source();
     source.authenticators[1].description = "alias-owner@example.invalid".into();
     source.group_memberships.push(bnauth_core::GroupMembership {
@@ -133,7 +146,10 @@ fn read_only_exports_use_committed_memberships_without_saving() {
     for slot in 2..24 {
         crate::test_support::add_sample(&mut source, 0, &format!("驗證器 {slot:02}"), "私人備註");
     }
+    source.authenticators[7].alias = "Alias-Z".into();
+    source.authenticators[22].alias = "Alias-B".into();
     ui.use_memory_vault(source.clone());
+    let alias_slots = [1, 7, 22];
     ui.app.runtime.path = directory.join("BNAuth.bnauth");
     ui.app.runtime.app.repository_state.growth_limited = true;
     ui.app.open_group_import(&ui.ctx);
@@ -154,8 +170,25 @@ fn read_only_exports_use_committed_memberships_without_saving() {
                 .app
                 .open_export(&ui.ctx, ExportTarget::Group(ui.app.model.groups[1].id)),
             Format::Full => ui.app.open_export(&ui.ctx, ExportTarget::Full),
+            Format::AliasJson => {
+                ui.app.switch_group(ui.app.model.groups[2].id);
+                ui.app.query = "查無結果".into();
+                assert!(ui.app.visible_ids().is_empty());
+                ui.app.open_export(&ui.ctx, ExportTarget::Aliases);
+            }
         }
         assert!(matches!(ui.app.dialog, Some(Dialog::Export(_))));
+        if format == Format::AliasJson {
+            let path = ui.app.runtime.path.with_file_name("alias.json");
+            // A directory at the fixed destination forces a real write failure.
+            std::fs::create_dir(&path).unwrap();
+            start_export(&mut ui, format);
+            assert_eq!(ui.points("匯出全庫有別名的驗證器，共 3 個。").len(), 1);
+            finish_export(&mut ui);
+            assert!(matches!(ui.app.dialog, Some(Dialog::Export(_))));
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, b"previous contents").unwrap();
+        }
         start_export(&mut ui, format);
         finish_export(&mut ui);
         assert!(ui.app.dialog.is_none(), "{} 匯出失敗", format.label());
@@ -191,6 +224,23 @@ fn read_only_exports_use_committed_memberships_without_saving() {
                 assert_eq!(exported, expected);
             }
             Format::Full => assert_eq!(bnauth_adapters::native::decode(&bytes).unwrap(), source),
+            Format::AliasJson => {
+                let json = std::str::from_utf8(&bytes).unwrap();
+                assert!(!json.contains("previous contents"));
+                assert!(json.contains(r#""battlenet": null"#));
+                let mut rows = json.split(r#""secret""#).skip(1);
+                for slot in alias_slots {
+                    let record = &source.authenticators[slot];
+                    let row = rows.next().unwrap();
+                    assert!(row.contains(&record.secret.hex()));
+                    assert!(row.contains(&format!(r#""name": "{}""#, record.name)));
+                    assert!(row.contains(&format!(r#""alias": "{}""#, record.alias)));
+                    assert!(!json.contains(&record.description));
+                }
+                assert!(rows.next().is_none());
+                assert!(!json.contains(r#""description""#));
+                assert!(!json.contains(&source.authenticators[0].name));
+            }
         }
         assert_eq!(ui.app.runtime.app.current.as_deref(), Some(&source));
         assert!(!ui.app.runtime.app.has_pending() && !ui.app.runtime.app.saving);
@@ -216,6 +266,7 @@ fn exports_use_the_clock_at_write_start_and_release_the_close_guard_after_writin
                 .app
                 .open_export(&ui.ctx, ExportTarget::Group(ui.app.model.default_group())),
             Format::Full => ui.app.open_export(&ui.ctx, ExportTarget::Full),
+            Format::AliasJson => ui.app.open_export(&ui.ctx, ExportTarget::Aliases),
         }
         ui.frame(Vec::new());
         let Some(Dialog::Export(form)) = &ui.app.dialog else {
@@ -250,6 +301,7 @@ fn exports_use_the_clock_at_write_start_and_release_the_close_guard_after_writin
             Format::Group => assert!(name.starts_with("Default-") && name.ends_with(".bnauth")),
             Format::Full => assert!(name.starts_with("BNAuth-") && name.ends_with(".bnauth")),
             Format::WinAuth2Xml => assert_eq!(name, "已保存的匯出標題.xml"),
+            Format::AliasJson => assert_eq!(name, "alias.json"),
         }
         let installed = std::fs::canonicalize(&path).unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -279,6 +331,15 @@ fn exports_use_the_clock_at_write_start_and_release_the_close_guard_after_writin
                 .unwrap();
                 assert_eq!(snapshot.service_time_sync.battlenet.as_ref(), Some(&record));
                 assert_eq!(snapshot.authenticators, original.authenticators);
+            }
+            Format::AliasJson => {
+                let json = std::str::from_utf8(&bytes).unwrap();
+                let (clock, entries) = json.split_once(r#""authenticators""#).unwrap();
+                assert!(clock.contains(r#""service_time_sync""#));
+                assert!(clock.contains(&record.server_time_ms.to_string()));
+                assert!(!json.contains(r#""description""#));
+                assert!(!json.contains(&original.authenticators[0].description));
+                assert!(entries.contains(&original.authenticators[0].alias));
             }
         }
         // The earlier manual sync is the only reason for a vault commit.

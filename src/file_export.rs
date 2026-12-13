@@ -36,6 +36,7 @@ pub(super) enum ExportTarget {
     Xml(Uuid),
     Group(Uuid),
     Full,
+    Aliases,
 }
 
 pub(super) struct ExportForm {
@@ -50,6 +51,7 @@ impl ExportForm {
             ExportTarget::Xml(_) => Format::WinAuth2Xml,
             ExportTarget::Group(_) => Format::Group,
             ExportTarget::Full => Format::Full,
+            ExportTarget::Aliases => Format::AliasJson,
         }
     }
 
@@ -58,6 +60,7 @@ impl ExportForm {
             ExportTarget::Xml(id) => model.entry(id).map_or("", |entry| &entry.record.name),
             ExportTarget::Group(id) => model.group_name(id).unwrap_or_default(),
             ExportTarget::Full => "BNAuth",
+            ExportTarget::Aliases => export_file::ALIAS_FILENAME,
         }
     }
 }
@@ -82,6 +85,7 @@ impl BnAuthApp {
                 }
             }
             ExportTarget::Group(id) if self.model.group_count(id) == 0 => return,
+            ExportTarget::Aliases if self.model.alias_count() == 0 => return,
             _ => {}
         }
         let name = match target {
@@ -124,27 +128,35 @@ impl BnAuthApp {
                 ui.label(format!("匯出此分組的驗證器，共 {authenticators} 個。"));
                 ui.label("分組名稱及組內排序會一併保存。");
             }
+            ExportTarget::Aliases => {
+                let authenticators = self.model.alias_count();
+                ui.label(format!("匯出全庫有別名的驗證器，共 {authenticators} 個。"));
+                ui.label("檔案開頭是共用校時資料，每筆只包含密鑰、名稱和別名。");
+                ui.label("檔案會存到 BNAuth.exe 所在的資料夾，並取代同名檔案。");
+            }
         }
         if format != Format::WinAuth2Xml {
             ui.add_space(8.0);
             ui.colored_label(RED, "檔案以明文儲存。");
         }
         let busy = self.runtime.export_job.is_some();
-        ui.add_space(8.0);
-        ui.label("檔名");
-        egui::containers::Sides::new().shrink_left().show(
-            ui,
-            |ui| {
-                ui.add_enabled(
-                    !busy,
-                    egui::TextEdit::singleline(&mut form.stem)
-                        .id(DialogEditor::ExportFilename.id())
-                        .desired_width(f32::INFINITY),
-                );
-            },
-            |ui| ui.label(format!(".{}", format.extension())),
-        );
-        ui.label("檔案會存到 BNAuth.exe 所在的資料夾，同名檔案會自動編號。");
+        if format != Format::AliasJson {
+            ui.add_space(8.0);
+            ui.label("檔名");
+            egui::containers::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(&mut form.stem)
+                            .id(DialogEditor::ExportFilename.id())
+                            .desired_width(f32::INFINITY),
+                    );
+                },
+                |ui| ui.label(format!(".{}", format.extension())),
+            );
+            ui.label("檔案會存到 BNAuth.exe 所在的資料夾，同名檔案會自動編號。");
+        }
         if !form.error.is_empty() {
             ui.add_space(8.0);
             ui.colored_label(RED, &form.error);
@@ -192,13 +204,19 @@ impl RuntimeState {
                 });
             }
             ExportTarget::Group(id) => Some(id),
-            ExportTarget::Full => None,
+            ExportTarget::Full | ExportTarget::Aliases => None,
         };
         let current = Arc::clone(current);
         let service_time_sync = bnauth_core::ServiceTimeSync {
             battlenet: clock.cloned(),
         };
         self.start_export_write(form.stem.clone(), format, move || {
+            if format == Format::AliasJson {
+                return native::encode_aliases_from_validated(
+                    &current.authenticators,
+                    &service_time_sync,
+                );
+            }
             let mut file = match group {
                 Some(id) => current.export_group(id)?,
                 None => current.as_ref().clone(),

@@ -83,6 +83,30 @@ fn full_backup_preserves_shared_memberships_independent_order_and_empty_groups()
     assert_eq!(fs::read(&primary).unwrap(), encoded.as_slice());
     assert_eq!(source, original);
     assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);
+
+    // The same vault has 1,050 memberships, 1,000 records and 999 aliases.
+    let aliases =
+        native::encode_aliases_from_validated(&source.authenticators, &source.service_time_sync)
+            .unwrap();
+    assert!(aliases.starts_with(b"{\n  \"service_time_sync\":"));
+    let table: serde_json::Value = serde_json::from_slice(&aliases).unwrap();
+    assert_eq!(table.as_object().unwrap().len(), 2);
+    assert_eq!(
+        table["service_time_sync"],
+        serde_json::json!(source.service_time_sync)
+    );
+    let rows = table["authenticators"].as_array().unwrap();
+    assert_eq!(rows.len(), 999);
+    for (row, saved) in rows.iter().zip(source.authenticators.iter().skip(1)) {
+        assert_eq!(
+            row,
+            &serde_json::json!({
+                "secret": saved.secret.hex(),
+                "name": saved.name,
+                "alias": saved.alias,
+            })
+        );
+    }
 }
 
 #[test]
@@ -180,7 +204,12 @@ fn full_export_protects_the_primary_and_limits_input_to_a_stem() {
 #[cfg(windows)]
 #[test]
 fn all_exports_reject_network_paths_before_encoding() {
-    for format in [Format::WinAuth2Xml, Format::Group, Format::Full] {
+    for format in [
+        Format::WinAuth2Xml,
+        Format::Group,
+        Format::Full,
+        Format::AliasJson,
+    ] {
         for parent in [r"\\server\share", r"\\?\UNC\server\share"] {
             let primary = PathBuf::from(parent).join("BNAuth.bnauth");
             let result = export_file::write_with_cleanup(

@@ -566,6 +566,17 @@ impl BnAuthApp {
                 self.open_full_restore(ctx);
                 ui.close();
             }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    self.model.alias_count() > 0,
+                    egui::Button::new(bnauth_adapters::export_file::Format::AliasJson.title()),
+                )
+                .clicked()
+            {
+                self.open_export(ctx, ExportTarget::Aliases);
+                ui.close();
+            }
         });
         if keyboard_menu
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))

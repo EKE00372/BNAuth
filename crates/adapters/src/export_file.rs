@@ -16,6 +16,7 @@ use std::{
 
 pub const GROUP_IMPORT_TITLE: &str = "匯入單組備份";
 pub const FULL_RESTORE_TITLE: &str = "還原完整備份";
+pub const ALIAS_FILENAME: &str = "alias.json";
 #[cfg(windows)]
 const LOCAL_EXPORT_NOTICE: &str = "僅支援匯出到本機磁碟，請將 BNAuth 資料夾移至本機磁碟。";
 
@@ -24,6 +25,7 @@ pub enum Format {
     WinAuth2Xml,
     Group,
     Full,
+    AliasJson,
 }
 
 impl Format {
@@ -31,6 +33,7 @@ impl Format {
         match self {
             Self::WinAuth2Xml => "xml",
             Self::Group | Self::Full => "bnauth",
+            Self::AliasJson => "json",
         }
     }
 
@@ -39,6 +42,7 @@ impl Format {
             Self::WinAuth2Xml => "匯出 WinAuth2 XML",
             Self::Group => "匯出此分組",
             Self::Full => "備份完整資料庫",
+            Self::AliasJson => "匯出別名資料表",
         }
     }
 
@@ -47,6 +51,7 @@ impl Format {
             Self::WinAuth2Xml => "XML",
             Self::Group => "分組檔",
             Self::Full => "完整備份",
+            Self::AliasJson => "別名資料表",
         }
     }
 }
@@ -90,6 +95,7 @@ pub fn suggested_backup_filename(name: &str, date: (u16, u16, u16)) -> String {
 pub fn suggested_stem(format: Format, name: &str) -> String {
     match format {
         Format::WinAuth2Xml => filename_stem(name, "驗證器"),
+        Format::AliasJson => "alias".into(),
         Format::Full | Format::Group => {
             #[cfg(windows)]
             {
@@ -136,6 +142,9 @@ pub struct ExportCleanup {
 }
 
 fn export_name(stem: &str, format: Format) -> Result<String, String> {
+    if format == Format::AliasJson {
+        return Ok(ALIAS_FILENAME.to_owned());
+    }
     if stem.trim().is_empty()
         || stem.ends_with(['.', ' '])
         || stem.chars().any(invalid_char)
@@ -173,10 +182,11 @@ pub fn write_with_cleanup<B: AsRef<[u8]>>(
     let directory = primary
         .parent()
         .ok_or_else(|| ErrorCode::WriteFailed.notice().to_string())?;
+    let fixed = format == Format::AliasJson;
     #[cfg(windows)]
-    let parent = {
+    let (parent, target) = {
         use std::path::{Component, Prefix};
-        use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_ATTRIBUTE_READONLY};
         if matches!(directory.components().next(),
             Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
         {
@@ -192,15 +202,31 @@ pub fn write_with_cleanup<B: AsRef<[u8]>>(
             pending.remove(&parent).map_err(|error| error.to_string())?;
             cleanup.pending = None;
         }
-        parent
+        let target = if fixed {
+            parent
+                .open_guarded(name.as_ref(), true)
+                .map_err(write_io_error)?
+        } else {
+            None
+        };
+        if let Some(file) = &target
+            && file_access::handle_info(file)
+                .map_err(write_io_error)?
+                .dwFileAttributes
+                & FILE_ATTRIBUTE_READONLY
+                != 0
+        {
+            return Err(ErrorCode::PermissionDenied.notice().to_string());
+        }
+        (parent, target)
     };
     let encoded = encode()?;
     let bytes = encoded.as_ref();
     crate::native::checked_file_size(bytes.len() as u64)?;
     let temp = format!(".BNAuth-export-{}.tmp", uuid::Uuid::new_v4());
     #[cfg(windows)]
-    let mut temporary =
-        ExportTemporary::create_in(parent, temp.as_ref(), false).map_err(directory_error)?;
+    let mut temporary = ExportTemporary::create_in(parent, temp.as_ref(), target.is_some())
+        .map_err(directory_error)?;
     #[cfg(not(windows))]
     let mut temporary = {
         let _ = cleanup;
@@ -208,6 +234,10 @@ pub fn write_with_cleanup<B: AsRef<[u8]>>(
     };
     let result = (|| {
         let file = temporary.file_mut();
+        #[cfg(windows)]
+        if let Some(source) = &target {
+            file_access::copy_file_dacl(source, file).map_err(write_io_error)?;
+        }
         crate::write_and_flush(
             file,
             bytes,
@@ -215,20 +245,26 @@ pub fn write_with_cleanup<B: AsRef<[u8]>>(
             || Ok(()),
         )?;
         temporary.verify(bytes)?;
+        #[cfg(windows)]
+        let replace = target.is_some();
+        #[cfg(windows)]
+        drop(target);
+        #[cfg(not(windows))]
+        let replace = fixed;
 
         // No existence probe: let the non-replacing rename decide which name is free.
         // A collision only retries the rename of the same verified file.
         let mut number = 1u64;
         loop {
             if !name.eq_ignore_ascii_case("BNAuth.bnauth") {
-                match temporary.install(&name, false) {
+                match temporary.install(&name, replace) {
                     Ok(()) => {
                         #[cfg(windows)]
                         return temporary.installed_path().map_err(write_io_error);
                         #[cfg(not(windows))]
                         return fs::canonicalize(directory.join(name)).map_err(write_io_error);
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) if !fixed && error.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(write_io_error(error)),
                 }
             }

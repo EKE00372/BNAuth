@@ -154,6 +154,7 @@ fn basename_only_exports_and_relative_primary_protection_work_from_the_current_d
             ("繁體標題", Format::WinAuth2Xml, "繁體標題.xml"),
             ("遊戲分組", Format::Group, "遊戲分組.bnauth"),
             ("完整備份", Format::Full, "完整備份.bnauth"),
+            ("alias", Format::AliasJson, "alias.json"),
         ] {
             let installed = write(primary, stem, format, b"new export").unwrap();
             assert!(installed.is_absolute());
@@ -164,7 +165,7 @@ fn basename_only_exports_and_relative_primary_protection_work_from_the_current_d
         assert_eq!(numbered.file_name().unwrap(), "bnauth(2).bnauth");
         assert!(write(primary, r".\BNAuth", Format::Full, b"overwrite").is_err());
         assert_eq!(fs::read(primary).unwrap(), b"protected primary");
-        assert_eq!(fs::read_dir(root).unwrap().count(), 5);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 6);
     }
 
     // Only the child runs in a different current directory.
@@ -256,13 +257,84 @@ fn an_open_parent_cannot_be_renamed_and_replaced_until_installation_finishes() {
 }
 
 #[test]
+fn exports_retain_destination_dacl_and_inheritance_or_use_directory_defaults() {
+    use std::os::windows::process::CommandExt;
+    let directory = Directory::new();
+    let acl = directory.0.join("access.rules");
+    let icacls = |path: &Path, action: &str, arg: Option<&std::ffi::OsStr>| {
+        let output = std::process::Command::new("icacls.exe")
+            .arg(path)
+            .arg(action)
+            .args(arg)
+            .creation_flags(0x08000000)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "icacls {action} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let read_dacl = |path: &Path| {
+        icacls(path, "/save", Some(acl.as_os_str()));
+        let saved = fs::read(&acl).unwrap();
+        fs::remove_file(&acl).unwrap();
+        saved
+    };
+    let primary = directory.vault();
+    let format = Format::AliasJson;
+    let path = directory.0.join(ALIAS_FILENAME);
+    fs::write(&path, b"reference").unwrap();
+    let defaults = read_dacl(&path);
+    fs::remove_file(&path).unwrap();
+    write(&primary, "", format, b"new file").unwrap();
+    assert_eq!(read_dacl(&path), defaults);
+
+    let original = fs::metadata(&path).unwrap().permissions();
+    let mut locked = original.clone();
+    locked.set_readonly(true);
+    fs::set_permissions(&path, locked).unwrap();
+    let blocked = write_with_cleanup(&mut ExportCleanup::default(), &primary, "", format, || {
+        Err::<Vec<u8>, _>("encoded a read-only destination".into())
+    });
+    fs::set_permissions(&path, original).unwrap();
+    assert_eq!(
+        blocked.unwrap_err(),
+        ErrorCode::PermissionDenied.notice().to_string()
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"new file");
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+
+    // Explicitly deny anonymous read access only to this generated test file.
+    icacls(&path, "/deny", Some(std::ffi::OsStr::new("*S-1-5-7:(R)")));
+    let inherited = read_dacl(&path);
+    assert_ne!(inherited, defaults);
+    write(&primary, "", format, b"with inheritance").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"with inheritance");
+    assert_eq!(read_dacl(&path), inherited);
+
+    icacls(&path, "/inheritance:d", None);
+    let protected = read_dacl(&path);
+    assert_ne!(protected, inherited);
+    write(&primary, "", format, b"without inheritance").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"without inheritance");
+    assert_eq!(read_dacl(&path), protected);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn retrying_a_locked_or_replaced_export_temporary_lists_the_path_before_encoding() {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
     let directory = Directory::new();
     let primary = directory.vault();
     let mut cleanup = ExportCleanup::default();
-    for format in [Format::WinAuth2Xml, Format::Group, Format::Full] {
+    for format in [
+        Format::WinAuth2Xml,
+        Format::Group,
+        Format::Full,
+        Format::AliasJson,
+    ] {
         let name = export_name("測試", format).unwrap();
         let path = directory.0.join(&name);
         let residue = directory
