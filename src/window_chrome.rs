@@ -380,6 +380,14 @@ fn paint_icon(painter: &egui::Painter, center: Pos2, control: Control, pinned: b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{click_events, key_event, pointer_button};
+    use egui::{
+        Event, Key, Modifiers,
+        PointerButton::{self, Primary, Secondary},
+    };
+
+    const TITLE: Pos2 = Pos2::new(90.0, 18.0);
+    const DRAG_OFFSET: Vec2 = Vec2::new(15.0, 15.0);
 
     struct Harness {
         chrome: WindowChrome,
@@ -394,18 +402,7 @@ mod tests {
     impl Harness {
         fn new(modal: bool) -> Self {
             let ctx = egui::Context::default();
-            let mut fonts = egui::FontDefinitions::empty();
-            fonts.font_data.insert(
-                "Nowar".into(),
-                egui::FontData::from_static(include_bytes!(
-                    "../assets/fonts/NowarSansTW-Regular.ttf"
-                ))
-                .into(),
-            );
-            fonts
-                .families
-                .insert(egui::FontFamily::Proportional, vec!["Nowar".into()]);
-            ctx.set_fonts(fonts);
+            ctx.set_fonts(crate::app::APP_FONTS.clone());
             let mut value = Self {
                 chrome: WindowChrome::default(),
                 ctx,
@@ -455,33 +452,54 @@ mod tests {
         }
 
         fn click(&mut self, point: Pos2) -> Vec<ViewportCommand> {
-            let mut commands = Vec::new();
-            for pressed in [true, false] {
-                commands.extend(self.frame(vec![
-                    egui::Event::PointerMoved(point),
-                    egui::Event::PointerButton {
-                        pos: point,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ]));
-            }
+            let mut commands = self.frame(click_events(point, Primary, true));
+            commands.extend(self.frame(click_events(point, Primary, false)));
             commands
         }
 
         fn drag(&mut self, point: Pos2) -> Vec<ViewportCommand> {
-            let mut commands = self.frame(vec![
-                egui::Event::PointerMoved(point),
-                egui::Event::PointerButton {
-                    pos: point,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
-            commands.extend(self.frame(vec![egui::Event::PointerMoved(point + Vec2::splat(15.0))]));
+            let mut commands = self.frame(click_events(point, Primary, true));
+            commands.extend(self.frame(vec![Event::PointerMoved(point + DRAG_OFFSET)]));
             commands
+        }
+
+        // Hover and press in separate frames for held and cancelled gestures.
+        fn press(&mut self, point: Pos2, button: PointerButton) -> Vec<ViewportCommand> {
+            let mut commands = self.frame(vec![Event::PointerMoved(point)]);
+            commands.extend(self.frame(vec![pointer_button(point, button, true, Modifiers::NONE)]));
+            commands
+        }
+
+        fn release(&mut self, point: Pos2, button: PointerButton) -> Vec<ViewportCommand> {
+            self.frame(vec![pointer_button(point, button, false, Modifiers::NONE)])
+        }
+
+        fn pending_title_drag() -> Self {
+            let mut ui = Self::new(false);
+            let commands = ui.press(TITLE, Primary);
+            assert!(native_gesture_commands(&commands).is_empty());
+            assert!(ui.chrome.primary_origin.is_some());
+            ui
+        }
+
+        fn assert_idle(&self, commands: &[ViewportCommand]) {
+            assert!(native_gesture_commands(commands).is_empty(), "{commands:?}");
+            assert!(self.chrome.primary_origin.is_none());
+        }
+
+        fn finish_cancelled_drag(&mut self) {
+            let moved = TITLE + DRAG_OFFSET;
+            let mut commands = self.frame(vec![Event::PointerMoved(moved)]);
+            commands.extend(self.release(moved, Primary));
+            self.assert_idle(&commands);
+        }
+
+        fn assert_next_drag(&mut self, target: Pos2, expected: ViewportCommand) {
+            let commands = self.drag(target);
+            assert_eq!(native_gesture_commands(&commands), vec![&expected]);
+            assert!(self.chrome.primary_origin.is_none());
+            let released = self.release(target + DRAG_OFFSET, Primary);
+            self.assert_idle(&released);
         }
     }
 
@@ -536,26 +554,10 @@ mod tests {
 
     #[test]
     fn title_drag_and_all_eight_edges_use_native_dragging() {
-        assert!(
-            Harness::new(false)
-                .drag(Pos2::new(90.0, 18.0))
-                .contains(&ViewportCommand::StartDrag)
-        );
-        for (point, direction) in [
-            (Pos2::new(2.0, 2.0), ResizeDirection::NorthWest),
-            (Pos2::new(200.0, 2.0), ResizeDirection::North),
-            (Pos2::new(398.0, 2.0), ResizeDirection::NorthEast),
-            (Pos2::new(2.0, 430.0), ResizeDirection::West),
-            (Pos2::new(398.0, 430.0), ResizeDirection::East),
-            (Pos2::new(2.0, 858.0), ResizeDirection::SouthWest),
-            (Pos2::new(200.0, 858.0), ResizeDirection::South),
-            (Pos2::new(398.0, 858.0), ResizeDirection::SouthEast),
-        ] {
-            let commands = Harness::new(true).drag(point);
-            assert!(
-                commands.contains(&ViewportCommand::BeginResize(direction)),
-                "{direction:?}: {commands:?}"
-            );
+        for (point, expected) in chrome_drag_targets() {
+            let modal = matches!(expected, ViewportCommand::BeginResize(_));
+            let commands = Harness::new(modal).drag(point);
+            assert_eq!(native_gesture_commands(&commands), vec![&expected]);
             assert!(!commands.contains(&ViewportCommand::Close));
         }
     }
@@ -696,14 +698,6 @@ mod tests {
                 .any(|command| matches!(command, ViewportCommand::BeginResize(_)))
         );
     }
-    fn chrome_button(pos: Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
-        egui::Event::PointerButton {
-            pos,
-            button,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        }
-    }
 
     fn native_gesture_commands(commands: &[ViewportCommand]) -> Vec<&ViewportCommand> {
         commands
@@ -719,7 +713,7 @@ mod tests {
 
     fn chrome_drag_targets() -> [(Pos2, ViewportCommand); 9] {
         [
-            (Pos2::new(90.0, 18.0), ViewportCommand::StartDrag),
+            (TITLE, ViewportCommand::StartDrag),
             (
                 Pos2::new(2.0, 2.0),
                 ViewportCommand::BeginResize(ResizeDirection::NorthWest),
@@ -762,49 +756,20 @@ mod tests {
             // This client-area gap has no drag-sensitive widget and is outside the
             // title, resize handles and caption buttons.
             let blank = Pos2::new(200.0, 400.0);
-            let mut commands = ui.frame(vec![egui::Event::PointerMoved(blank)]);
-            commands.extend(ui.frame(vec![chrome_button(
-                blank,
-                egui::PointerButton::Primary,
-                true,
-            )]));
-            commands.extend(ui.frame(vec![egui::Event::PointerMoved(target)]));
-            commands.extend(ui.frame(vec![chrome_button(
-                target,
-                egui::PointerButton::Secondary,
-                true,
-            )]));
-            let moved = target + Vec2::splat(15.0);
-            commands.extend(ui.frame(vec![egui::Event::PointerMoved(moved)]));
-            assert!(
-                ui.ctx
-                    .input(|input| { input.pointer.button_down(egui::PointerButton::Primary) })
-            );
+            let mut commands = ui.press(blank, Primary);
+            commands.extend(ui.press(target, Secondary));
+            let moved = target + DRAG_OFFSET;
+            commands.extend(ui.frame(vec![Event::PointerMoved(moved)]));
+            assert!(ui.ctx.input(|input| input.pointer.button_down(Primary)));
             assert!(
                 native_gesture_commands(&commands).is_empty(),
                 "wrong source for {expected:?}: {commands:?}"
             );
-            for button in [egui::PointerButton::Secondary, egui::PointerButton::Primary] {
-                commands.extend(ui.frame(vec![chrome_button(moved, button, false)]));
+            for button in [Secondary, Primary] {
+                commands.extend(ui.release(moved, button));
             }
-            assert!(
-                native_gesture_commands(&commands).is_empty(),
-                "release submitted {expected:?}: {commands:?}"
-            );
-            assert!(ui.chrome.primary_origin.is_none());
-
-            // Releasing a rejected gesture must leave the next genuine left-button
-            // press free to initiate exactly one native operation in the same region.
-            let commands = ui.drag(target);
-            assert_eq!(native_gesture_commands(&commands), vec![&expected]);
-            assert!(ui.chrome.primary_origin.is_none());
-            let released = ui.frame(vec![chrome_button(
-                moved,
-                egui::PointerButton::Primary,
-                false,
-            )]);
-            assert!(native_gesture_commands(&released).is_empty());
-            assert!(ui.chrome.primary_origin.is_none());
+            ui.assert_idle(&commands);
+            ui.assert_next_drag(target, expected);
         }
     }
 
@@ -812,19 +777,10 @@ mod tests {
     fn secondary_only_never_starts_title_drag_or_any_resize_handle() {
         for (target, expected) in chrome_drag_targets() {
             let mut ui = Harness::new(false);
-            let mut commands = ui.frame(vec![egui::Event::PointerMoved(target)]);
-            commands.extend(ui.frame(vec![chrome_button(
-                target,
-                egui::PointerButton::Secondary,
-                true,
-            )]));
-            let moved = target + Vec2::splat(15.0);
-            commands.extend(ui.frame(vec![egui::Event::PointerMoved(moved)]));
-            commands.extend(ui.frame(vec![chrome_button(
-                moved,
-                egui::PointerButton::Secondary,
-                false,
-            )]));
+            let mut commands = ui.press(target, Secondary);
+            let moved = target + DRAG_OFFSET;
+            commands.extend(ui.frame(vec![Event::PointerMoved(moved)]));
+            commands.extend(ui.release(moved, Secondary));
             assert!(
                 native_gesture_commands(&commands).is_empty(),
                 "secondary started {expected:?}: {commands:?}"
@@ -835,137 +791,35 @@ mod tests {
 
     #[test]
     fn escape_cancels_pending_title_drag_and_next_primary_press_works() {
-        let mut ui = Harness::new(false);
-        let title = Pos2::new(90.0, 18.0);
-        let mut commands = ui.frame(vec![egui::Event::PointerMoved(title)]);
-        commands.extend(ui.frame(vec![chrome_button(
-            title,
-            egui::PointerButton::Primary,
-            true,
-        )]));
-        assert!(native_gesture_commands(&commands).is_empty());
-        assert!(ui.chrome.primary_origin.is_some());
-        commands.extend(ui.frame(vec![egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: Some(egui::Key::Escape),
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]));
-        assert!(ui.chrome.primary_origin.is_none());
-        let moved = title + Vec2::splat(15.0);
-        commands.extend(ui.frame(vec![egui::Event::PointerMoved(moved)]));
-        commands.extend(ui.frame(vec![chrome_button(
-            moved,
-            egui::PointerButton::Primary,
-            false,
-        )]));
-        commands.extend(ui.frame(vec![egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: Some(egui::Key::Escape),
-            pressed: false,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]));
-        assert!(
-            native_gesture_commands(&commands).is_empty(),
-            "cancelled title drag sent a native command: {commands:?}"
-        );
-        assert!(ui.chrome.primary_origin.is_none());
-        let commands = ui.drag(title);
-        assert_eq!(
-            native_gesture_commands(&commands),
-            vec![&ViewportCommand::StartDrag]
-        );
-        let released = ui.frame(vec![chrome_button(
-            moved,
-            egui::PointerButton::Primary,
-            false,
-        )]);
-        assert!(native_gesture_commands(&released).is_empty());
-        assert!(ui.chrome.primary_origin.is_none());
+        let mut ui = Harness::pending_title_drag();
+        let escape = |pressed| key_event(Key::Escape, pressed, Modifiers::NONE);
+        let cancelled = ui.frame(vec![escape(true)]);
+        ui.assert_idle(&cancelled);
+        ui.finish_cancelled_drag();
+        let released = ui.frame(vec![escape(false)]);
+        ui.assert_idle(&released);
+        ui.assert_next_drag(TITLE, ViewportCommand::StartDrag);
     }
+
     #[test]
     fn losing_focus_cancels_pending_title_drag_and_next_primary_press_works() {
-        let mut ui = Harness::new(false);
-        let title = Pos2::new(90.0, 18.0);
-        let mut commands = ui.frame(vec![egui::Event::PointerMoved(title)]);
-        commands.extend(ui.frame(vec![chrome_button(
-            title,
-            egui::PointerButton::Primary,
-            true,
-        )]));
-        assert!(native_gesture_commands(&commands).is_empty());
-        assert!(ui.chrome.primary_origin.is_some());
-
-        // egui-winit updates both RawInput.focused and the focus event. Keep the
-        // button physically held here so only focus cancellation invalidates it.
-        ui.focused = false;
-        commands.extend(ui.frame(vec![egui::Event::WindowFocused(false)]));
-        assert!(ui.chrome.primary_origin.is_none());
-        ui.focused = true;
-        commands.extend(ui.frame(vec![egui::Event::WindowFocused(true)]));
-        let moved = title + Vec2::splat(15.0);
-        commands.extend(ui.frame(vec![egui::Event::PointerMoved(moved)]));
-        commands.extend(ui.frame(vec![chrome_button(
-            moved,
-            egui::PointerButton::Primary,
-            false,
-        )]));
-        assert!(
-            native_gesture_commands(&commands).is_empty(),
-            "focus-cancelled title drag sent a native command: {commands:?}"
-        );
-        assert!(ui.chrome.primary_origin.is_none());
-
-        let commands = ui.drag(title);
-        assert_eq!(
-            native_gesture_commands(&commands),
-            vec![&ViewportCommand::StartDrag]
-        );
-        let released = ui.frame(vec![chrome_button(
-            moved,
-            egui::PointerButton::Primary,
-            false,
-        )]);
-        assert!(native_gesture_commands(&released).is_empty());
-        assert!(ui.chrome.primary_origin.is_none());
+        let mut ui = Harness::pending_title_drag();
+        // egui-winit updates both RawInput.focused and the focus event.
+        // Keep the mouse button down until focus has returned.
+        for focused in [false, true] {
+            ui.focused = focused;
+            let commands = ui.frame(vec![Event::WindowFocused(focused)]);
+            ui.assert_idle(&commands);
+        }
+        ui.finish_cancelled_drag();
+        ui.assert_next_drag(TITLE, ViewportCommand::StartDrag);
     }
 
     #[test]
     fn releasing_pending_title_press_clears_origin_and_next_primary_drag_works() {
-        let mut ui = Harness::new(false);
-        let title = Pos2::new(90.0, 18.0);
-        let mut commands = ui.frame(vec![egui::Event::PointerMoved(title)]);
-        commands.extend(ui.frame(vec![chrome_button(
-            title,
-            egui::PointerButton::Primary,
-            true,
-        )]));
-        assert!(native_gesture_commands(&commands).is_empty());
-        assert!(ui.chrome.primary_origin.is_some());
-
-        // Release without moving far enough to start a native drag. The pending
-        // source must still be cleared instead of waiting for an active handoff.
-        commands.extend(ui.frame(vec![chrome_button(
-            title,
-            egui::PointerButton::Primary,
-            false,
-        )]));
-        assert!(native_gesture_commands(&commands).is_empty());
-        assert!(ui.chrome.primary_origin.is_none());
-
-        let commands = ui.drag(title);
-        assert_eq!(
-            native_gesture_commands(&commands),
-            vec![&ViewportCommand::StartDrag]
-        );
-        let released = ui.frame(vec![chrome_button(
-            title + Vec2::splat(15.0),
-            egui::PointerButton::Primary,
-            false,
-        )]);
-        assert!(native_gesture_commands(&released).is_empty());
-        assert!(ui.chrome.primary_origin.is_none());
+        let mut ui = Harness::pending_title_drag();
+        let released = ui.release(TITLE, Primary);
+        ui.assert_idle(&released);
+        ui.assert_next_drag(TITLE, ViewportCommand::StartDrag);
     }
 }
