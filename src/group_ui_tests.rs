@@ -241,6 +241,7 @@ fn large_search_renders_visible_rows_and_reuses_codes_until_scrolling_or_time_st
 fn search_group_labels_reflow_and_follow_moves_renames_and_reload() {
     let mut ui = GroupUi::new();
     let mut model = VaultModel::from_snapshot(&bnauth_core::VaultSnapshot::new_empty());
+    // The full group list must wrap inside the tooltip at the minimum window size.
     let name = "國際戰網遊戲角色帳號";
     let source = model.add_group(name).unwrap();
     let target = model.add_group("常用").unwrap();
@@ -264,6 +265,21 @@ fn search_group_labels_reflow_and_follow_moves_renames_and_reload() {
             egui::Shape::Text(t) if t.galley.text() == label && t.galley.elided == (scale == 2.0)
         )));
     }
+    let point = ui.point("Only");
+    ui.frame_scaled(vec![egui::Event::PointerMoved(point)], 2.0);
+    for _ in 0..25 {
+        ui.frame_scaled(Vec::new(), 2.0);
+    }
+    let hint = format!("Only\n分組：{label}");
+    let screen = Rect::from_min_size(Pos2::ZERO, MINIMUM_SIZE);
+    assert_eq!(ui.ctx.global_style().spacing.tooltip_width, 380.0);
+    assert!(ui.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Text(t) if t.galley.text() == hint
+            && !t.galley.elided
+            && t.galley.rect.width() <= 380.0
+            && screen.intersect(shape.clip_rect).contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
+    )));
+
     ui.app.query.clear();
     ui.app.switch_group(source);
     ui.frame(Vec::new());

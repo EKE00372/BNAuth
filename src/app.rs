@@ -213,6 +213,7 @@ pub struct BnAuthApp {
 fn configure_spacing(style: &mut egui::Style) {
     style.spacing.button_padding = Vec2::new(10.0, 7.0);
     style.spacing.item_spacing = Vec2::new(6.0, 6.0);
+    style.spacing.tooltip_width = 380.0;
 }
 
 pub(crate) static APP_FONTS: LazyLock<egui::FontDefinitions> = LazyLock::new(|| {
