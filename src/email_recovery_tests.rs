@@ -180,7 +180,7 @@ fn email_recovery_saves_a_valid_secret_before_showing_success() {
     }
     replace(&mut ui, DialogEditor::RestoreCode, "abcd123456");
     assert!(!ui.has_invalid_border(DialogEditor::RestoreCode));
-    for invalid in ["常用A", "全形Ａ"] {
+    for invalid in ["常用A", "含 空格"] {
         reject(&mut ui, DialogEditor::Alias, invalid);
     }
     replace(&mut ui, DialogEditor::Alias, "常用a");

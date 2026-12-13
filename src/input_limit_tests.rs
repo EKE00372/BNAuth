@@ -213,11 +213,11 @@ fn minimum_window_edit_keeps_invalid_alias_and_limits_typing_and_paste() {
         frame(ui, vec![edit_input(paste, text)]);
     };
     for paste in [false, true] {
-        replace(&mut ui, paste, "全形！");
+        replace(&mut ui, paste, "有 空格");
         assert!(ui.has_invalid_border(DialogEditor::Alias));
         click_label(&mut ui, "套用");
         assert!(
-            matches!(&ui.app.dialog, Some(Dialog::Edit { fields: EntryFields { alias, .. }, .. }) if alias == "全形！")
+            matches!(&ui.app.dialog, Some(Dialog::Edit { fields: EntryFields { alias, .. }, .. }) if alias == "有 空格")
         );
         let expected = "漢".repeat(ALIAS_CHAR_LIMIT);
         replace(&mut ui, paste, &format!("{expected}!"));

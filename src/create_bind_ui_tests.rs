@@ -379,7 +379,7 @@ fn a_created_authenticator_is_saved_only_after_naming_and_confirmation() {
     assert!(!ui.has_invalid_border(DialogEditor::CreateBindUrl));
     assert_eq!(requests.get(), 0);
     fill_metadata(&mut ui);
-    for invalid in ["綁定-a", "全形Ａ"] {
+    for invalid in ["綁定-a", "全形Ａ", "有 空格"] {
         replace(&mut ui, DialogEditor::Alias, invalid);
         click(&mut ui, "建立並綁定");
         assert!(ui.has_invalid_border(DialogEditor::Alias));

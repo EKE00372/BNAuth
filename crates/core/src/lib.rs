@@ -491,7 +491,7 @@ fn validate_entry_text(value: &str, label: &str) -> Result<(), String> {
 pub fn validate_alias(value: &str) -> Result<(), String> {
     for (index, ch) in value.chars().enumerate() {
         if index >= MAX_ALIAS_CHARS
-            || !(ch == ' ' || ch.is_ascii_graphic()
+            || !(ch.is_ascii_graphic()
                 || matches!(ch as u32,
                     0x3007 | 0x3400..=0x4dbf | 0x4e00..=0x9fff |
                     0xf900..=0xfa6d | 0xfa70..=0xfad9 |

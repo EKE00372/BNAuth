@@ -353,6 +353,8 @@ fn membership_and_alias_integrity_in_external_files() {
     two.validate().unwrap();
     for alias in [
         "烤咕咕-A",
+        "bad name",
+        " A",
         "　",
         "Ｂ",
         "２",
