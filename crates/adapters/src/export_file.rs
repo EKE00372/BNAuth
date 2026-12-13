@@ -5,9 +5,10 @@ use crate::temp_cleanup_error;
 use bnauth_core::ErrorCode;
 #[cfg(windows)]
 use bnauth_core::OperationError;
+#[cfg(test)]
+use std::io::Write;
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -234,17 +235,18 @@ pub fn write_with_cleanup<B: AsRef<[u8]>>(
     let temporary = ExportTemporary::create(&parent.join(name));
     let mut temporary = temporary.map_err(write_error)?;
     let result = (|| {
-        let result = (|| {
-            let file = temporary.file_mut();
-            #[cfg(windows)]
-            if let Some(source) = target.as_ref().filter(|_| copy_acl) {
-                copy_file_dacl(source, file)?;
-            }
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            temporary.verify(bytes)
-        })();
-        result.map_err(write_error)?;
+        let file = temporary.file_mut();
+        #[cfg(windows)]
+        if let Some(source) = target.as_ref().filter(|_| copy_acl) {
+            copy_file_dacl(source, file).map_err(write_error)?;
+        }
+        crate::write_and_flush(
+            file,
+            bytes,
+            #[cfg(test)]
+            || Ok(()),
+        )?;
+        temporary.verify(bytes)?;
         // On Windows, rename the already verified file through the same guarded handle.
         #[cfg(windows)]
         let replace_existing = target.is_some();
@@ -350,12 +352,9 @@ impl ExportTemporary {
         self.file.as_mut().expect("temporary owns its file")
     }
 
-    fn verify(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        if crate::file_matches_bytes(self.file_mut(), bytes)? {
-            Ok(())
-        } else {
-            Err(std::io::Error::other("匯出檔案讀回核對失敗"))
-        }
+    fn verify(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let actual = crate::read_file_bytes(self.file_mut(), bytes.len() as u64, write_error)?;
+        crate::verify_written_bytes(&actual, bytes)
     }
 
     fn install(&mut self, path: &Path, replace_existing: bool) -> std::io::Result<()> {

@@ -1,10 +1,11 @@
 //! Durable single-writer repository. All methods and Drop stay on its worker thread.
-use crate::{native, operation_io_error, temp_cleanup_error};
+use crate::{native, read_file_bytes, read_io_error, temp_cleanup_error, write_io_error};
 use bnauth_core::{ErrorCode, VaultSnapshot};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::io::Write;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
     marker::PhantomData,
     path::{Path, PathBuf},
     rc::Rc,
@@ -85,58 +86,14 @@ impl CleanupFailure {
 // identity capture and bounded reading.
 fn inspect_open(file: &mut File) -> Result<(Zeroizing<Vec<u8>>, FileStamp), String> {
     let identity = platform::file_identity(file)?;
-    let bytes = read_open(file)?;
+    let size = file.metadata().map_err(read_io_error)?.len();
+    let bytes = read_file_bytes(file, size, read_io_error)?;
     let hash = Sha256::digest(&*bytes).into();
     Ok((bytes, FileStamp { identity, hash }))
 }
 
-fn read_open(file: &mut File) -> Result<Zeroizing<Vec<u8>>, String> {
-    file.seek(SeekFrom::Start(0)).map_err(primary_io_error)?;
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take(native::MAX_FILE as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(primary_io_error)?;
-    if bytes.len() > native::MAX_FILE {
-        return Err(ErrorCode::FileTooLarge.notice().to_string());
-    }
-    Ok(bytes)
-}
-
 fn stamp_open(file: &mut File) -> Result<FileStamp, String> {
-    stamp_and_compare(file, None).map(|(stamp, _)| stamp)
-}
-
-fn stamp_and_compare(
-    file: &mut File,
-    expected: Option<&[u8]>,
-) -> Result<(FileStamp, bool), String> {
-    let identity = platform::file_identity(file)?;
-    file.rewind().map_err(primary_io_error)?;
-    let mut reader = file.take(native::MAX_FILE as u64 + 1);
-    let mut buffer = Zeroizing::new([0_u8; 16 * 1024]);
-    let mut hash = Sha256::new();
-    let mut remaining = expected;
-    loop {
-        match reader.read(&mut buffer[..]) {
-            Ok(0) => break,
-            Ok(_) if reader.limit() == 0 => {
-                return Err(ErrorCode::FileTooLarge.notice().to_string());
-            }
-            Ok(n) => {
-                hash.update(&buffer[..n]);
-                remaining = remaining.and_then(|bytes| bytes.strip_prefix(&buffer[..n]));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(primary_io_error(error)),
-        }
-    }
-    Ok((
-        FileStamp {
-            identity,
-            hash: hash.finalize().into(),
-        },
-        remaining == Some(&[]),
-    ))
+    inspect_open(file).map(|(_, stamp)| stamp)
 }
 
 struct OpenedPrimary<T> {
@@ -212,7 +169,7 @@ fn primary_is_read_only(primary: Option<&File>) -> Result<bool, String> {
     let Some(primary) = primary else {
         return Ok(false);
     };
-    let metadata = primary.metadata().map_err(primary_io_error)?;
+    let metadata = primary.metadata().map_err(read_io_error)?;
     Ok(metadata.permissions().readonly())
 }
 
@@ -435,9 +392,12 @@ impl Repository {
                         .map_err(write_io_error)?;
                     return Err(ErrorCode::WriteFailed.notice().to_string());
                 }
-                file.write_all(&encoded).map_err(write_io_error)?;
-                self.inject(FaultPoint::BeforeFlush)?;
-                file.sync_all().map_err(write_io_error)
+                crate::write_and_flush(
+                    &mut file,
+                    &encoded,
+                    #[cfg(test)]
+                    || self.inject(FaultPoint::BeforeFlush),
+                )
             })();
             // The original creation handle owns even a partial write. Only read
             // a failed write if cleanup fails and we will need its stamp to retry.
@@ -446,15 +406,13 @@ impl Repository {
                 let Err(error) = delete_verified(&file, failed) else {
                     return Err(reason);
                 };
-                let (owned, _) = self.inspect_stage(&mut file, &temp, None)?;
+                let (owned, _) = self.inspect_stage(&mut file, &temp)?;
                 self.retain_for_cleanup(&owned, error);
                 return Err(reason);
             }
-            let (owned, matches) = self.inspect_stage(&mut file, &temp, Some(&encoded))?;
+            let (owned, bytes) = self.inspect_stage(&mut file, &temp)?;
             staged = Some((owned, file));
-            if !matches {
-                return Err(ErrorCode::WriteFailed.notice().to_string());
-            }
+            crate::verify_written_bytes(&bytes, &encoded)?;
             self.inject(FaultPoint::AfterStage)?;
             // The guard keeps the acknowledged bytes stable while rechecking the path.
             self.check_primary_path()?;
@@ -741,9 +699,8 @@ impl Repository {
         &mut self,
         file: &mut File,
         path: &Path,
-        expected: Option<&[u8]>,
-    ) -> Result<(OwnedFile, bool), String> {
-        let (stamp, matches) = stamp_and_compare(file, expected).map_err(|error| {
+    ) -> Result<(OwnedFile, Zeroizing<Vec<u8>>), String> {
+        let (bytes, stamp) = inspect_open(file).map_err(|error| {
             self.blocked = true;
             if ErrorCode::FileTooLarge.matches_message(&error) {
                 error
@@ -761,7 +718,7 @@ impl Repository {
                 path: path.to_owned(),
                 stamp,
             },
-            matches,
+            bytes,
         ))
     }
     fn retain_for_cleanup(&mut self, owned: &OwnedFile, error: CleanupFailure) -> String {
@@ -908,24 +865,12 @@ impl Repository {
         Ok(())
     }
 }
-fn write_io_error(error: std::io::Error) -> String {
-    operation_io_error(&error, ErrorCode::WriteFailed)
-        .notice()
-        .to_string()
-}
-
 fn verification_error_code(error: &str) -> ErrorCode {
     if ErrorCode::FileTooLarge.matches_message(error) {
         ErrorCode::FileTooLarge
     } else {
         ErrorCode::WriteFailed
     }
-}
-
-fn primary_io_error(error: std::io::Error) -> String {
-    operation_io_error(&error, ErrorCode::ReadFailed)
-        .notice()
-        .to_string()
 }
 
 fn cleanup_io_error(error: std::io::Error) -> CleanupFailure {
@@ -970,7 +915,7 @@ fn recover_startup_primary(
     // Install the verified source by handle, then reacquire the usual main
     // guard and verify the bytes before acknowledging the recovered snapshot.
     crate::export_file::rename_open_file_without_replace(&opened.file, primary)
-        .map_err(primary_io_error)?;
+        .map_err(read_io_error)?;
     let OpenedPrimary {
         file,
         decoded,
@@ -1050,8 +995,8 @@ fn cleanup_failures(
 fn find_remnants(parent: &Path) -> Result<Vec<PathBuf>, String> {
     const PREFIX: &[u8] = b".BNAuth.bnauth.";
     let mut result = vec![];
-    for entry in fs::read_dir(parent).map_err(primary_io_error)? {
-        let entry = entry.map_err(primary_io_error)?;
+    for entry in fs::read_dir(parent).map_err(read_io_error)? {
+        let entry = entry.map_err(read_io_error)?;
         let name = entry.file_name();
         let Some((prefix, tail)) = name.as_encoded_bytes().split_at_checked(PREFIX.len()) else {
             continue;
@@ -1075,6 +1020,7 @@ fn find_remnants(parent: &Path) -> Result<Vec<PathBuf>, String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaultPoint {
     BeforeWrite,
+    #[cfg(test)]
     BeforeFlush,
     AfterStage,
     BeforeReplace,
@@ -1135,7 +1081,7 @@ mod platform {
         Ok(value)
     }
     fn last_read_error() -> String {
-        primary_io_error(std::io::Error::last_os_error())
+        read_io_error(std::io::Error::last_os_error())
     }
     fn last_write_error() -> String {
         write_io_error(std::io::Error::last_os_error())
@@ -1267,7 +1213,7 @@ mod platform {
             .open(path)
     }
     pub fn open_guarded(path: &Path, delete: bool) -> Result<Option<File>, String> {
-        open_guarded_io(path, delete).map_err(primary_io_error)
+        open_guarded_io(path, delete).map_err(read_io_error)
     }
     pub(super) fn open_guarded_io(path: &Path, delete: bool) -> std::io::Result<Option<File>> {
         open_guarded_wide(

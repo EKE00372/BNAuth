@@ -1,5 +1,5 @@
 //! Readable UTF-8 JSON working files with strict schema and size validation.
-use crate::operation_io_error;
+use crate::{read_file_bytes, read_io_error};
 use bnauth_core::{
     AuthenticatorFields, AuthenticatorRecord, ErrorCode, Group, GroupFields, ServiceTimeSync, Uuid,
     ValidatedBackup, VaultFile, VaultSnapshot,
@@ -13,7 +13,7 @@ use std::{
     fmt,
     io::{self, Write},
 };
-use std::{fs::File, io::Read, path::Path};
+use std::{fs::File, path::Path};
 use zeroize::Zeroizing;
 
 pub const MAX_FILE: usize = 32 * 1024 * 1024;
@@ -109,18 +109,17 @@ pub fn read_full_for_restore(path: &Path) -> Result<ValidatedBackup, String> {
     decode_scoped(&read_bytes(path)?, false)
 }
 
+pub(crate) fn checked_file_size(size: u64) -> Result<usize, String> {
+    if size > MAX_FILE as u64 {
+        return Err(ErrorCode::FileTooLarge.notice().to_string());
+    }
+    Ok(size as usize)
+}
+
 fn read_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    let report = |error: io::Error| {
-        operation_io_error(&error, ErrorCode::ReadFailed)
-            .notice()
-            .to_string()
-    };
-    let file = File::open(path).map_err(report)?;
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take(MAX_FILE as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(report)?;
-    Ok(bytes)
+    let mut file = File::open(path).map_err(read_io_error)?;
+    let size = file.metadata().map_err(read_io_error)?.len();
+    read_file_bytes(&mut file, size, read_io_error)
 }
 
 fn decode_scoped(bytes: &[u8], group: bool) -> Result<ValidatedBackup, String> {
@@ -133,9 +132,7 @@ fn decode_scoped(bytes: &[u8], group: bool) -> Result<ValidatedBackup, String> {
 struct FieldText<'a>(#[serde(borrow)] Cow<'a, str>);
 
 fn json_body(bytes: &[u8]) -> Result<&[u8], String> {
-    if bytes.len() > MAX_FILE {
-        return Err(ErrorCode::FileTooLarge.notice().to_string());
-    }
+    checked_file_size(bytes.len() as u64)?;
     // Editors may add a UTF-8 BOM or change line endings. Neither changes the DTO.
     #[cfg(all(test, windows))]
     JSON_DECODE_CALLS.with(|calls| calls.set(calls.get() + 1));

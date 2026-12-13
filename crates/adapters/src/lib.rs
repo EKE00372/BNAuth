@@ -41,22 +41,52 @@ pub fn io_error_detail(error: &std::io::Error) -> String {
     error.to_string()
 }
 
-/// Compare the whole open file, including its length, without retaining another copy.
-fn file_matches_bytes(file: &mut std::fs::File, mut expected: &[u8]) -> std::io::Result<bool> {
-    use std::io::{ErrorKind, Read, Seek};
+fn read_io_error(error: std::io::Error) -> String {
+    operation_io_error(&error, ErrorCode::ReadFailed)
+        .notice()
+        .to_string()
+}
 
-    file.rewind()?;
-    let mut buffer = zeroize::Zeroizing::new([0_u8; 64 * 1024]);
-    loop {
-        let count = match file.read(&mut buffer[..]) {
-            Ok(0) => return Ok(expected.is_empty()),
-            Ok(count) => count,
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        let Some(rest) = expected.strip_prefix(&buffer[..count]) else {
-            return Ok(false);
-        };
-        expected = rest;
+fn write_io_error(error: std::io::Error) -> String {
+    operation_io_error(&error, ErrorCode::WriteFailed)
+        .notice()
+        .to_string()
+}
+
+fn write_and_flush(
+    file: &mut std::fs::File,
+    bytes: &[u8],
+    #[cfg(test)] before_flush: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    file.write_all(bytes).map_err(write_io_error)?;
+    #[cfg(test)]
+    before_flush()?;
+    file.sync_all().map_err(write_io_error)
+}
+
+/// Use the caller's open handle. A backup can grow after the initial size check.
+fn read_file_bytes(
+    file: &mut std::fs::File,
+    size: u64,
+    report: fn(std::io::Error) -> String,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    use std::io::{Read, Seek};
+
+    let size = native::checked_file_size(size)?;
+    file.rewind().map_err(report)?;
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(size));
+    file.take(native::MAX_FILE as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(report)?;
+    native::checked_file_size(bytes.len() as u64)?;
+    Ok(bytes)
+}
+
+fn verify_written_bytes(actual: &[u8], expected: &[u8]) -> Result<(), String> {
+    if actual != expected {
+        return Err(ErrorCode::WriteFailed.notice().to_string());
     }
+    Ok(())
 }
