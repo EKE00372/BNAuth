@@ -213,12 +213,13 @@ fn primary_drag_reorder_and_group_drop_save_once() {
 }
 
 #[test]
-fn delete_on_mouse_release_cannot_reuse_selection_after_move() {
+fn delete_on_mouse_release_cannot_reuse_selection_after_move_or_removal() {
     let delete = |pressed| key_event(Key::Delete, pressed, Modifiers::NONE);
-    for action in ["移動至分組", "移動", "拖曳"] {
+    for action in ["從分組移除", "移動至分組", "移動", "拖曳"] {
         let (mut ui, commits) = drag_ui_with_shared_member(true);
         click_label(&mut ui, "全選");
         assert_eq!(ui.app.selected.len(), 2);
+        let second = ui.app.visible_ids()[1];
         let target = if action == "拖曳" {
             begin_drag(&mut ui, Primary, Modifiers::NONE);
             over_target(&mut ui, Target::Group)
@@ -228,11 +229,17 @@ fn delete_on_mouse_release_cannot_reuse_selection_after_move() {
             } else {
                 let more = Pos2::new(WINDOW_SIZE.x - 36.0, ui.point("Drag First").y + 29.0);
                 click(&mut ui, more);
-                let menu = ui.point(action);
-                frame(&mut ui, vec![Event::PointerMoved(menu)]);
-                frame(&mut ui, vec![]);
+                if action == "移動至分組" {
+                    let menu = ui.point(action);
+                    frame(&mut ui, vec![Event::PointerMoved(menu)]);
+                    frame(&mut ui, vec![]);
+                }
             }
-            let pos = ui.point("Drag Target    0");
+            let pos = ui.point(if action == "從分組移除" {
+                action
+            } else {
+                "Drag Target    0"
+            });
             frame(&mut ui, click_events(pos, Primary, true));
             pos
         };
@@ -243,11 +250,19 @@ fn delete_on_mouse_release_cannot_reuse_selection_after_move() {
         assert!(ui.app.dialog.is_none(), "{action}");
         assert_eq!(commits.load(Ordering::Relaxed), 1, "{action}");
         assert_eq!(ui.app.model.group_count(ui.app.model.groups[2].id), 2);
-        assert!(ui.app.selected.is_empty(), "{action}");
-        assert_eq!(
-            ui.app.model.group_count(ui.app.model.groups[1].id),
-            if action == "移動" { 2 } else { 1 }
-        );
+        if action == "從分組移除" {
+            assert_eq!(ui.app.selected, BTreeSet::from([second]));
+            frame(&mut ui, vec![delete(true)]);
+            assert!(
+                matches!(&ui.app.dialog, Some(Dialog::Delete(rows)) if rows.as_slice() == [second])
+            );
+        } else {
+            assert!(ui.app.selected.is_empty(), "{action}");
+            assert_eq!(
+                ui.app.model.group_count(ui.app.model.groups[1].id),
+                if action == "移動" { 2 } else { 1 }
+            );
+        }
     }
 }
 

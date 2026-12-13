@@ -450,6 +450,7 @@ fn row_copy_menu_saves_one_link_and_keeps_the_source() {
     advance_visible(&mut ui, 4);
     let more = Pos2::new(NORMAL_SIZE.x - 36.0, ui.point("要複製的驗證器").y + 29.0);
     click_visible(&mut ui, more);
+    assert!(ui.points("從分組移除").is_empty());
     for action in ["移動至分組", "複製到分組"] {
         hover_submenu(&mut ui, action);
         assert!(ui.points("預設    1").is_empty());

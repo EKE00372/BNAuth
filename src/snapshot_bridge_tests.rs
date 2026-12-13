@@ -156,7 +156,7 @@ fn moving_all_entries_out_then_deleting_the_empty_group_preserves_every_record_o
 }
 
 #[test]
-fn deletion_preserves_each_groups_order_with_interleaved_links() {
+fn deletion_and_removal_preserve_each_groups_order_with_interleaved_links() {
     let mut view = VaultModel::from_snapshot(&fixture());
     let a = view.groups[1].id;
     let b = view.groups[2].id;
@@ -186,8 +186,13 @@ fn deletion_preserves_each_groups_order_with_interleaved_links() {
     assert_eq!(view.filtered(b, "", false), [shared, other]);
     let slot = view.entry_slot(shared);
     assert_eq!(saved.authenticators[slot].id, shared);
-    let reopened = VaultModel::from_snapshot(&saved);
-    assert_eq!(reopened.snapshot(), saved);
+    let unlinked = view.snapshot_for_removal(&saved, slot, b);
+    unlinked.validate().unwrap();
+    view.apply_snapshot(&unlinked);
+    assert_eq!(view.snapshot(), unlinked);
+    assert_eq!(view.filtered(b, "", false), [other]);
+    let reopened = VaultModel::from_snapshot(&unlinked);
+    assert_eq!(reopened.snapshot(), unlinked);
     assert_eq!(reopened.group_count(reopened.groups[1].id), 1);
-    assert_eq!(reopened.group_count(reopened.groups[2].id), 2);
+    assert_eq!(reopened.group_count(reopened.groups[2].id), 1);
 }

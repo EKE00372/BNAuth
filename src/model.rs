@@ -379,6 +379,26 @@ impl VaultModel {
     }
 
     pub fn snapshot_for_deletion(&self, current: &VaultSnapshot, ids: &[Uuid]) -> VaultSnapshot {
+        self.snapshot_without(current, ids, None)
+    }
+
+    pub fn snapshot_for_removal(
+        &self,
+        current: &VaultSnapshot,
+        row: usize,
+        group: Uuid,
+    ) -> VaultSnapshot {
+        let entry = &self.entries[row];
+        debug_assert!(entry.memberships.len() > 1);
+        self.snapshot_without(current, &[entry.record.id], Some(group))
+    }
+
+    fn snapshot_without(
+        &self,
+        current: &VaultSnapshot,
+        ids: &[Uuid],
+        only_group: Option<Uuid>,
+    ) -> VaultSnapshot {
         let removed: HashSet<_> = ids.iter().copied().collect();
         let mut affected = HashSet::new();
         for id in &removed {
@@ -390,18 +410,25 @@ impl VaultModel {
             );
         }
         let mut candidate = current.clone();
-        candidate
-            .authenticators
-            .retain(|e| !removed.contains(&e.id));
+        if only_group.is_none() {
+            candidate
+                .authenticators
+                .retain(|e| !removed.contains(&e.id));
+        }
         // Renumber before retain shifts the physical slots of the links.
         let links = &mut candidate.group_memberships;
         for group in affected {
-            let kept = self.link_slots(group).filter(|&slot| {
-                !removed.contains(&current.group_memberships[slot].authenticator_id)
-            });
-            Self::write_group_order(links, group, kept);
+            if only_group.is_none_or(|id| id == group) {
+                let kept = self.link_slots(group).filter(|&slot| {
+                    !removed.contains(&current.group_memberships[slot].authenticator_id)
+                });
+                Self::write_group_order(links, group, kept);
+            }
         }
-        links.retain(|link| !removed.contains(&link.authenticator_id));
+        links.retain(|link| {
+            only_group.is_some_and(|id| id != link.group_id)
+                || !removed.contains(&link.authenticator_id)
+        });
         candidate
     }
 
@@ -789,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_reuses_data_but_allows_independent_order() {
+    fn copy_reuses_data_but_allows_independent_order_and_removal() {
         let mut model = empty_model();
         let other = model.add_group("常用").unwrap();
         let first = model.add_test_entry("A", "", model.default_group());
@@ -811,9 +838,15 @@ mod tests {
         assert_eq!(model.filtered(other, "", false), [second, first]);
         assert_eq!(model.filtered(model.default_group(), "改名", true), [first]);
         assert_eq!(model.entries.len(), 2);
+        let candidate = model.snapshot_for_removal(&sorted, 0, model.default_group());
+        candidate.validate().unwrap();
+        model.apply_snapshot(&candidate);
+        assert_eq!(model.snapshot(), candidate);
+        assert_eq!(model.filtered(model.default_group(), "", false), [second]);
+        assert_eq!(model.filtered(other, "", false), [second, first]);
         assert!(model.delete_entries(&[second]));
         assert_eq!(model.filtered(other, "", false), [first]);
-        assert_eq!(model.filtered(model.default_group(), "", false), [first]);
+        assert!(model.filtered(model.default_group(), "", false).is_empty());
         model.snapshot().validate().unwrap();
     }
 

@@ -488,6 +488,15 @@ impl BnAuthApp {
         }
     }
 
+    fn remove_from_group(&mut self, row: usize) {
+        let candidate = self
+            .model
+            .snapshot_for_removal(self.current_vault(), row, self.group);
+        if let Err(error) = self.runtime.queue_edit(ListEdit::Refresh, || candidate) {
+            self.notify(error);
+        }
+    }
+
     fn tab_context_menu(&mut self, tab: &egui::Response, group: Uuid, writable: bool) {
         let ctx = &tab.ctx;
         let mut popup = egui::Popup::context_menu(tab);
@@ -1035,6 +1044,14 @@ impl BnAuthApp {
                             self.group_menu(ui, GroupTransfer::Copy(model_index))
                         });
                     });
+                    if count > 1
+                        && ui
+                            .add_enabled(writable, egui::Button::new("從分組移除"))
+                            .clicked()
+                    {
+                        self.remove_from_group(model_index);
+                        ui.close();
+                    }
                     if ui.button("查看資料").clicked() {
                         let dialog = Dialog::details(&self.model, &self.model.entries[model_index]);
                         self.open_dialog(ui.ctx(), dialog);

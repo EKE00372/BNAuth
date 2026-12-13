@@ -87,36 +87,41 @@ fn alias_grows_left_from_the_copy_button_in_lists_and_searches() {
 }
 
 #[test]
-fn edit_prunes_only_rows_leaving_the_visible_selection_after_save() {
-    for use_key in [false, true] {
+fn remove_or_edit_prunes_only_rows_leaving_the_visible_selection_after_save() {
+    for search in [false, true] {
         for retry in [false, true] {
-            let mut ui = two_selected_with_alias(true, "");
+            let mut ui = two_selected_with_alias(search, "");
             let ids = ui.app.visible_ids();
             let original = ui.app.runtime.app.current.clone();
             let gate = gated_repository(&mut ui, 1);
             gate.release();
             open_first_row(&mut ui);
-            for label in [
-                "移動",
-                "移動至分組",
-                "複製到分組",
-                "查看資料",
-                "匯出 WinAuth2 XML",
-            ] {
-                assert!(ui.points(label).is_empty(), "{label}");
+            if search {
+                for label in [
+                    "移動",
+                    "移動至分組",
+                    "複製到分組",
+                    "從分組移除",
+                    "查看資料",
+                    "匯出 WinAuth2 XML",
+                ] {
+                    assert!(ui.points(label).is_empty(), "{label}");
+                }
+                assert!(!ui.points("刪除驗證器").is_empty());
+                click_label(&mut ui, "編輯");
+                let Some(Dialog::Edit {
+                    fields: EntryFields { name, .. },
+                    ..
+                }) = &mut ui.app.dialog
+                else {
+                    panic!("edit dialog")
+                };
+                *name = "Else".into();
+                advance_visible(&mut ui, 3);
+                click_label(&mut ui, "套用");
+            } else {
+                click_label(&mut ui, "從分組移除");
             }
-            assert!(!ui.points("刪除驗證器").is_empty());
-            click_label(&mut ui, "編輯");
-            let Some(Dialog::Edit {
-                fields: EntryFields { name, .. },
-                ..
-            }) = &mut ui.app.dialog
-            else {
-                panic!("edit dialog")
-            };
-            *name = "Else".into();
-            advance_visible(&mut ui, 3);
-            click_label(&mut ui, "套用");
             wait_runtime(&mut ui);
             assert!(ui.app.runtime.app.has_pending());
             assert_eq!(ui.app.visible_ids(), ids);
@@ -142,7 +147,7 @@ fn edit_prunes_only_rows_leaving_the_visible_selection_after_save() {
             advance_visible(&mut ui, 3);
             assert!(!ui.points("取消全選").is_empty());
             assert!(!ui.points("已選 1").is_empty());
-            if use_key {
+            if search {
                 let focus = egui::Id::unique(("row_title", ids[1]));
                 ui.ctx.memory_mut(|m| m.request_focus(focus));
                 interactive_frame(
