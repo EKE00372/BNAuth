@@ -348,15 +348,16 @@ impl Repository {
             if self.fault == Some(Fault::TempAlreadyExists) {
                 fs::write(&temp, b"external pre-existing temp").map_err(write_io_error)?;
             }
+            let copy_acl = self.primary_guard.is_some();
             let create_result = {
                 #[cfg(test)]
                 if let Some(Fault::TempCreate(kind)) = self.fault {
                     Err(std::io::Error::new(kind, "模擬暫存檔建立失敗"))
                 } else {
-                    platform::create_temp(&temp)
+                    platform::create_temp(&temp, copy_acl)
                 }
                 #[cfg(not(test))]
-                platform::create_temp(&temp)
+                platform::create_temp(&temp, copy_acl)
             };
             let mut file = create_result.map_err(|error| {
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -372,6 +373,12 @@ impl Repository {
                 }
             })?;
             let write_result = (|| -> Result<(), String> {
+                // The NTFS primary guard already grants READ_CONTROL. Copy its
+                // DACL before any plaintext reaches the replacement or a residue.
+                #[cfg(windows)]
+                if let Some(primary) = &self.primary_guard {
+                    crate::file_access::copy_file_dacl(primary, &file).map_err(write_io_error)?;
+                }
                 #[cfg(test)]
                 if matches!(
                     self.fault,
@@ -1110,8 +1117,8 @@ mod platform {
     pub fn save_access_denied(directory: &Path, primary: &Path) -> bool {
         directory_write_access(directory).is_err_and(access_denied) || replacement_denied(primary)
     }
-    pub fn create_temp(path: &Path) -> std::io::Result<File> {
-        let (access, share) = crate::file_access::temporary_access();
+    pub fn create_temp(path: &Path, copy_acl: bool) -> std::io::Result<File> {
+        let (access, share) = crate::file_access::temporary_access(copy_acl);
         OpenOptions::new()
             .read(true)
             .write(true)
@@ -1253,7 +1260,7 @@ mod platform {
     pub fn save_access_denied(_: &Path, _: &Path) -> bool {
         true
     }
-    pub fn create_temp(_: &Path) -> std::io::Result<File> {
+    pub fn create_temp(_: &Path, _: bool) -> std::io::Result<File> {
         Err(std::io::Error::other("不支援的平台。"))
     }
     pub fn open_guarded(_: &Path, _: bool) -> Result<Option<File>, String> {

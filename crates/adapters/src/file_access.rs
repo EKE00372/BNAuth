@@ -117,11 +117,87 @@ pub(super) fn final_path(
     }
 }
 
-pub(super) fn temporary_access() -> (u32, u32) {
+/// Never let readers open a replacement under the directory's default permissions
+/// before the original DACL has been applied. New files inherit the defaults.
+pub(super) fn temporary_access(copy_acl: bool) -> (u32, u32) {
     use windows_sys::Win32::{
         Foundation::{GENERIC_READ, GENERIC_WRITE},
-        Storage::FileSystem::{DELETE, FILE_SHARE_READ, SYNCHRONIZE},
+        Storage::FileSystem::{DELETE, FILE_SHARE_READ, SYNCHRONIZE, WRITE_DAC},
     };
     let access = GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE;
-    (access, FILE_SHARE_READ)
+    if copy_acl {
+        (access | WRITE_DAC, 0)
+    } else {
+        (access, FILE_SHARE_READ)
+    }
+}
+
+pub(super) fn copy_file_dacl(source: &File, output: &File) -> std::io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::ERROR_INSUFFICIENT_BUFFER,
+        Security::{
+            DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, GetSecurityDescriptorControl,
+            PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED,
+            SE_DACL_PROTECTED, SetKernelObjectSecurity, SetSecurityDescriptorControl,
+            UNPROTECTED_DACL_SECURITY_INFORMATION,
+        },
+    };
+    // The kernel returns a self-relative descriptor. Word storage keeps it aligned.
+    let mut descriptor = vec![0usize; 64];
+    loop {
+        let bytes = std::mem::size_of_val(descriptor.as_slice()) as u32;
+        let mut needed = 0;
+        if unsafe {
+            GetKernelObjectSecurity(
+                source.as_raw_handle(),
+                DACL_SECURITY_INFORMATION,
+                descriptor.as_mut_ptr().cast(),
+                bytes,
+                &mut needed,
+            )
+        } != 0
+        {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed <= bytes {
+            return Err(error);
+        }
+        descriptor.resize((needed as usize).div_ceil(std::mem::size_of::<usize>()), 0);
+    }
+    let descriptor_ptr = descriptor.as_mut_ptr().cast();
+    let mut control = 0;
+    let mut revision = 0;
+    if unsafe { GetSecurityDescriptorControl(descriptor_ptr, &mut control, &mut revision) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // When setting a descriptor, Windows requires the request bit to retain
+    // the source's automatic-inheritance flag, including on a protected DACL.
+    if control & SE_DACL_AUTO_INHERITED != 0
+        && unsafe {
+            SetSecurityDescriptorControl(
+                descriptor_ptr,
+                SE_DACL_AUTO_INHERIT_REQ,
+                SE_DACL_AUTO_INHERIT_REQ,
+            )
+        } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let protection = if control & SE_DACL_PROTECTED != 0 {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    if unsafe {
+        SetKernelObjectSecurity(
+            output.as_raw_handle(),
+            DACL_SECURITY_INFORMATION | protection,
+            descriptor_ptr,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
