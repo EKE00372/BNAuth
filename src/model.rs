@@ -26,6 +26,7 @@ impl Entry {
     pub fn matches(&self, folded: &str) -> bool {
         folded.is_empty()
             || self.record.name.to_lowercase().contains(folded)
+            || self.record.alias.to_lowercase().contains(folded)
     }
 }
 

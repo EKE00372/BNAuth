@@ -78,7 +78,7 @@ fn shared_records_are_counted_once_and_search_deletion_removes_all_memberships()
     let mut ui = GroupUi::new();
     ui.size = MINIMUM_SIZE;
     let mut vault = list_vault(1_000);
-    vault.authenticators[0].name = "SharedA".into();
+    vault.authenticators[0].alias = "SharedA".into();
     vault.authenticators[101].name = "SharedB".into();
     let deleted = [vault.authenticators[0].id, vault.authenticators[101].id];
     vault.group_memberships.push(bnauth_core::GroupMembership {
@@ -92,20 +92,20 @@ fn shared_records_are_counted_once_and_search_deletion_removes_all_memberships()
         frame(&mut ui, Vec::new());
     }
     let survivors = [2, 4, 995].map(|row| vault.authenticators[row].id);
-    click(&mut ui, "SharedA");
+    click(&mut ui, "Row 0000");
     frame(&mut ui, Vec::new());
     click(&mut ui, "刪除");
     assert_eq!(ui.points("刪除後，此驗證器會從所有分組中移除。").len(), 1);
-    assert_eq!(ui.points("SharedA · 預設／Group 1").len(), 1);
+    assert_eq!(ui.points("Row 0000 · 預設／Group 1").len(), 1);
     click(&mut ui, "×");
     assert_eq!(ui.app.selected, BTreeSet::from([deleted[0]]));
     assert_eq!(ui.app.runtime.app.current.as_deref(), Some(&vault));
     frame(&mut ui, Vec::new());
-    click(&mut ui, "根據名稱查找");
+    click(&mut ui, "根據名稱或別名查找");
     frame(&mut ui, vec![egui::Event::Text("sHaReD".into())]);
     assert!(ui.app.selected.is_empty());
     assert_eq!(ui.app.visible_ids(), deleted);
-    click(&mut ui, "SharedA");
+    click(&mut ui, "Row 0000");
     press_key(&mut ui, egui::Key::A, egui::Modifiers::CTRL);
     assert_eq!(ui.app.selected, BTreeSet::from(deleted));
     assert_eq!(ui.points("已選 2").len(), 1);

@@ -256,7 +256,7 @@ fn search_disables_drag_reorder_and_tab_drop_for_shared_records() {
     let (mut ui, commits) = drag_ui_with_shared_member(true);
     let before = ui.current().clone();
     let token = ui.app.model.change_token();
-    click_label(&mut ui, "根據名稱查找");
+    click_label(&mut ui, "根據名稱或別名查找");
     frame(&mut ui, vec![Event::Text("drag".into())]);
     assert_eq!(ui.app.visible_ids().len(), 2);
     for target in [Target::Reorder, Target::Group] {

@@ -1,7 +1,7 @@
 use super::*;
 
 fn two_selected(search: bool) -> GroupUi {
-    two_selected_with_alias(search, "")
+    two_selected_with_alias(search, "Shared-A")
 }
 
 fn two_selected_with_alias(search: bool, alias: &str) -> GroupUi {
@@ -18,7 +18,7 @@ fn two_selected_with_alias(search: bool, alias: &str) -> GroupUi {
     vault.validate().unwrap();
     ui.use_memory_vault(vault);
     if search {
-        ui.app.query = "r".into();
+        ui.app.query = if alias.is_empty() { "r" } else { "shARED" }.into();
     }
     ui.app.select_all_visible();
     assert_eq!(ui.app.selected.len(), 2);
@@ -110,7 +110,7 @@ fn reload_reconciles_selection_with_the_confirmed_database() {
         let mut ui = two_selected(search);
         let mut disk = ui.current().clone();
         if search {
-            disk.authenticators[0].name = "Else".into();
+            disk.authenticators[0].alias.clear();
         } else {
             ui.app.switch_group(ui.app.model.groups[1].id);
             ui.app.select_all_visible();

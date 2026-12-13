@@ -779,7 +779,7 @@ impl BnAuthApp {
                         egui::TextEdit::singleline(&mut self.query)
                             .id(search_id)
                             .char_limit(MAX_ENTRY_CHARS)
-                            .hint_text("根據名稱查找"),
+                            .hint_text("根據名稱或別名查找"),
                     );
                     drop(paste);
                     if search.changed() {

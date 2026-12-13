@@ -325,7 +325,7 @@ fn tab_labels_align_with_controls_below_search() {
         assert!(ui.point("12").is_none(), "Tabs must not show counts");
         assert!(ui.point("總共 29 個，本組 8 個").is_some());
         let label = ui.point("預設").unwrap();
-        assert!(ui.point("根據名稱查找").unwrap().y < ui.header_rect.top());
+        assert!(ui.point("根據名稱或別名查找").unwrap().y < ui.header_rect.top());
         let left = ui.point("←").unwrap();
         let right = ui.point("→").unwrap();
         assert!((left.x - right.x).abs() < 0.1);

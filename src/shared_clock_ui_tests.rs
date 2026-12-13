@@ -324,7 +324,7 @@ fn a_failed_explicit_reload_cancels_clock_work_and_late_replies_cannot_block_clo
         click_label(&mut ui, "放棄");
         assert!(!ui.app.runtime.app.has_pending());
         assert_eq!(opens.load(Ordering::SeqCst), 1);
-        assert!(!ui.points("根據名稱查找").is_empty());
+        assert!(!ui.points("根據名稱或別名查找").is_empty());
         click_label(&mut ui, "重新讀取");
         wait_runtime(&mut ui);
         assert_eq!(opens.load(Ordering::SeqCst), 2);

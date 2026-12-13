@@ -157,7 +157,7 @@ fn minimum_window_search_and_list_shortcuts_respect_focus_and_write_access() {
         } else {
             assert!(ui.points(READ_ONLY_UPDATE_NOTICE).is_empty());
         }
-        click_label(&mut ui, "根據名稱查找");
+        click_label(&mut ui, "根據名稱或別名查找");
         frame(&mut ui, vec![egui::Event::Text("搜尋".into())]);
         key(&mut ui, egui::Key::A, ctrl);
         assert!(ui.app.selected.is_empty());
@@ -165,7 +165,7 @@ fn minimum_window_search_and_list_shortcuts_respect_focus_and_write_access() {
         assert!(ui.app.query.is_empty());
         assert!(ui.app.dialog.is_none());
         click_label(&mut ui, "搜尋文字");
-        click_label(&mut ui, "根據名稱查找");
+        click_label(&mut ui, "根據名稱或別名查找");
         key(&mut ui, egui::Key::Escape, egui::Modifiers::NONE);
         assert_eq!(ui.app.selected.len(), 1);
         click_label(&mut ui, "搜尋文字");
@@ -194,7 +194,7 @@ fn megabyte_unicode_search_paste_is_bounded_before_layout_and_never_writes() {
     let token = ui.app.model.change_token();
     click_label(&mut ui, "全選");
     assert_eq!(ui.app.selected.len(), 1);
-    click_label(&mut ui, "根據名稱查找");
+    click_label(&mut ui, "根據名稱或別名查找");
     let payload = megabyte_json();
     let expected: String = payload.chars().take(INPUT_CHAR_LIMIT).collect();
     frame(&mut ui, vec![egui::Event::Paste(payload)]);
@@ -362,7 +362,7 @@ fn search_128_scalar_boundary_preserves_unicode_and_lowercase_expansion() {
         let (mut ui, commits) = ready_ui(&name, "原始備註");
         let original = ui.current().clone();
         let token = ui.app.model.change_token();
-        click_label(&mut ui, "根據名稱查找");
+        click_label(&mut ui, "根據名稱或別名查找");
         // U+0130 lowercases to two scalars (i + combining dot). The 128-scalar
         // search boundary applies to the entered query after that expansion.
         let query = name.to_lowercase();
