@@ -85,6 +85,7 @@ enum GroupAction {
 enum DialogEditor {
     Name,
     Description,
+    Alias,
     Secret,
     Serial,
     RestoreCode,
@@ -109,6 +110,7 @@ impl DialogEditor {
         for field in [
             Name,
             Description,
+            Alias,
             Secret,
             Serial,
             RestoreCode,
@@ -1425,19 +1427,29 @@ impl BnAuthApp {
                     Dialog::FullRestore(form) => keep = self.full_restore_dialog(ui, form),
                     Dialog::Edit { id, fields, error } => {
                         ui.add_space(10.0);
-                        let (name, _) = fields.show(ui, Some("BattleTag 或自訂名稱"));
+                        let (name, _, alias) = fields.show(ui, Some("BattleTag 或自訂名稱"));
                         if name.changed()
                             && *error == bnauth_core::MISSING_ENTRY_NAME
                             && !fields.name.trim().is_empty()
                         {
                             error.clear();
                         }
+                        if alias.changed() {
+                            fields.invalid_alias =
+                                self.model.check_alias(&fields.alias, Some(*id)).is_err();
+                        }
+                        if fields.invalid_alias {
+                            show_invalid_field(ui, &alias);
+                        }
                         if !error.is_empty() {
                             ui.colored_label(RED, error.as_str());
                         }
                         ui.add_space(12.0);
-                        let (apply, _) =
-                            app_runtime::ActionButtons::Apply.show_row(ui, true, |_| {});
+                        let (apply, _) = app_runtime::ActionButtons::Apply.show_row(
+                            ui,
+                            !fields.invalid_alias,
+                            |_| {},
+                        );
                         if apply {
                             match self.save_entry_edit(*id, fields) {
                                 Ok(()) => keep = false,

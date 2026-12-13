@@ -216,9 +216,9 @@ impl BnAuthApp {
                 (email, serial, restore)
             })
             .inner;
-        let (name_field, metadata_changed) = ui
+        let (name_field, alias_field, metadata_changed) = ui
             .add_enabled_ui(editable, |ui| {
-                let (name_field, note_field) = form.fields.show(ui, None);
+                let (name_field, note_field, alias_field) = form.fields.show(ui, None);
                 let note_changed = note_field.changed();
                 if note_changed {
                     form.keep_email = false;
@@ -233,12 +233,19 @@ impl BnAuthApp {
                         form.fields.description.clear();
                     }
                 }
-                let changed = name_field.changed() || note_changed || keep_changed;
-                (name_field, changed)
+                let changed =
+                    name_field.changed() || note_changed || alias_field.changed() || keep_changed;
+                (name_field, alias_field, changed)
             })
             .inner;
         if recovering {
-            return self.email_recovery_progress(ui, form, &name_field, metadata_changed);
+            return self.email_recovery_progress(
+                ui,
+                form,
+                &name_field,
+                &alias_field,
+                metadata_changed,
+            );
         }
 
         let submit = ui
@@ -283,6 +290,7 @@ impl BnAuthApp {
                 (form.invalid_serial, &serial_field),
                 (form.invalid_restore, &restore_field),
                 (form.fields.invalid_name, &name_field),
+                (form.fields.invalid_alias, &alias_field),
             ],
             submit,
         );
@@ -297,6 +305,7 @@ impl BnAuthApp {
         ui: &mut egui::Ui,
         form: &mut Form,
         name_field: &egui::Response,
+        alias_field: &egui::Response,
         metadata_changed: bool,
     ) -> bool {
         let Some(Work::Received(received)) = &mut form.work else {
@@ -342,7 +351,14 @@ impl BnAuthApp {
                 Err(error) => form.error = error,
             }
         }
-        let invalid = show_invalid_fields(ui, [(form.fields.invalid_name, name_field)], save);
+        let invalid = show_invalid_fields(
+            ui,
+            [
+                (form.fields.invalid_name, name_field),
+                (form.fields.invalid_alias, alias_field),
+            ],
+            save,
+        );
         if !form.error.is_empty() {
             let error = ui.colored_label(RED, &form.error);
             if save && !invalid {

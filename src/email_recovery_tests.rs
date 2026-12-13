@@ -180,6 +180,10 @@ fn email_recovery_saves_a_valid_secret_before_showing_success() {
     }
     replace(&mut ui, DialogEditor::RestoreCode, "abcd123456");
     assert!(!ui.has_invalid_border(DialogEditor::RestoreCode));
+    for invalid in ["常用A", "全形Ａ"] {
+        reject(&mut ui, DialogEditor::Alias, invalid);
+    }
+    replace(&mut ui, DialogEditor::Alias, "常用a");
     click(&mut ui, "開始恢復");
     assert_eq!(requests.get(), 1);
     assert!(ui.recovery_in_progress());
@@ -208,10 +212,19 @@ fn email_recovery_saves_a_valid_secret_before_showing_success() {
     assert!(!ui.app.runtime.app.has_pending());
     assert_eq!(ui.current(), &original);
     assert!(ui.points(message).is_empty());
-    for editor in [DialogEditor::Name, DialogEditor::Description] {
+    for editor in [
+        DialogEditor::Name,
+        DialogEditor::Description,
+        DialogEditor::Alias,
+    ] {
         assert!(ui.ctx.read_response(editor.id()).unwrap().enabled());
     }
 
+    replace(&mut ui, DialogEditor::Alias, "常用A");
+    click(&mut ui, "確認");
+    assert!(ui.has_invalid_border(DialogEditor::Alias));
+    assert!(!ui.app.runtime.app.has_pending());
+    replace(&mut ui, DialogEditor::Alias, "修改後A");
     replace(&mut ui, DialogEditor::Name, "");
     click(&mut ui, "確認");
     assert!(ui.has_invalid_border(DialogEditor::Name));
@@ -241,6 +254,7 @@ fn email_recovery_saves_a_valid_secret_before_showing_success() {
     });
     assert_eq!(ui.app.runtime.sync_requests, 1);
     let record = assert_added(&ui, &original, target_group, 101);
+    assert_eq!(record.alias, "修改後A");
     assert_eq!(record.name, confirmed_name);
     assert_eq!(record.description, confirmed_note);
     assert_eq!(requests.get(), 1);

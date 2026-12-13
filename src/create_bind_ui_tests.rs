@@ -12,7 +12,7 @@ use std::{
 const CALLBACK: &str = "https://localhost/?ST=US-offline-fixture-session-token-1234567890";
 const NAME: &str = "  新建驗證器  ";
 const NOTE: &str = "  自訂備註  ";
-const ALIAS: &str = "";
+const ALIAS: &str = "綁定-A";
 const SUCCESS_NOTICE: &str = "戰網帳號已成功綁定驗證器。按下確認將驗證器資料存入 BNAuth。";
 const DISCARD_NOTICE: &str = "放棄操作會丟失驗證器資料，但戰網帳號的驗證器不會解綁。";
 const SAVED_NOTICE: &str = "已保存建立並綁定的驗證器";
@@ -91,10 +91,15 @@ fn submit(ui: &mut GroupUi) {
 fn fill_metadata(ui: &mut GroupUi) {
     replace(ui, DialogEditor::Name, NAME);
     replace(ui, DialogEditor::Description, NOTE);
+    replace(ui, DialogEditor::Alias, ALIAS);
 }
 
 fn assert_metadata_enabled(ui: &GroupUi, enabled: bool) {
-    for editor in [DialogEditor::Name, DialogEditor::Description] {
+    for editor in [
+        DialogEditor::Name,
+        DialogEditor::Description,
+        DialogEditor::Alias,
+    ] {
         assert_eq!(
             ui.ctx.read_response(editor.id()).unwrap().enabled(),
             enabled
@@ -126,6 +131,7 @@ fn create_and_bind_preserves_the_requested_initial_steps_and_retries_a_failed_re
     }
     assert_eq!(ui.points("名稱 *").len(), 1);
     assert_eq!(ui.points("備註").len(), 1);
+    assert_eq!(ui.points("別名").len(), 1);
     assert_metadata_enabled(&ui, true);
     let phone = ui.point("建立前請先在 Battle.net 綁定手機號碼並完成簡訊驗證。");
     assert!(text_is_red(
@@ -186,6 +192,8 @@ fn create_and_bind_preserves_the_requested_initial_steps_and_retries_a_failed_re
             .memory(|memory| memory.has_focus(DialogEditor::CreateBindUrl.id()))
     );
     try_replace_locked(&mut ui, DialogEditor::Name, "等待時不能改名");
+    try_replace_locked(&mut ui, DialogEditor::Alias, "等待時不能更換別名");
+    assert_eq!(ui.points(ALIAS).len(), 1);
     try_replace_locked(&mut ui, DialogEditor::Description, "等待時不能改備註");
     assert_eq!(ui.points(NAME).len(), 1);
     assert_eq!(ui.points(NOTE).len(), 1);
@@ -264,6 +272,7 @@ fn create_and_bind_preserves_the_requested_initial_steps_and_retries_a_failed_re
         assert!(ui.points(SESSION_TOKEN_NOTICE).is_empty());
         assert!(ui.points(BINDING_UNCONFIRMED_NOTICE).is_empty());
         assert_metadata_enabled(&ui, true);
+        assert_eq!(ui.points(ALIAS).len(), 1);
         assert_eq!(ui.points(NAME).len(), 1);
         assert_eq!(ui.points(NOTE).len(), 1);
         replace(&mut ui, DialogEditor::Name, "重新開始後可修改");
@@ -370,6 +379,13 @@ fn a_created_authenticator_is_saved_only_after_naming_and_confirmation() {
     assert!(!ui.has_invalid_border(DialogEditor::CreateBindUrl));
     assert_eq!(requests.get(), 0);
     fill_metadata(&mut ui);
+    for invalid in ["綁定-a", "全形Ａ"] {
+        replace(&mut ui, DialogEditor::Alias, invalid);
+        click(&mut ui, "建立並綁定");
+        assert!(ui.has_invalid_border(DialogEditor::Alias));
+        assert_eq!(requests.get(), 0);
+    }
+    replace(&mut ui, DialogEditor::Alias, ALIAS);
     click(&mut ui, "建立並綁定");
     assert_eq!(requests.get(), 1);
     senders[0].send(Ok(fixture())).unwrap();
@@ -387,6 +403,7 @@ fn a_created_authenticator_is_saved_only_after_naming_and_confirmation() {
     let secret = Secret::from_bytes(SEED);
     ui.assert_preview_code(&secret);
     try_replace_locked(&mut ui, DialogEditor::Name, "");
+    try_replace_locked(&mut ui, DialogEditor::Alias, "不能改別名");
     try_replace_locked(&mut ui, DialogEditor::Description, "結果後不能改備註");
     assert_eq!(ui.points(NAME).len(), 1);
     assert_eq!(ui.points(NOTE).len(), 1);

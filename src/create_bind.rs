@@ -189,10 +189,10 @@ impl BnAuthApp {
             ui.colored_label(RED, "建立前請先在 Battle.net 綁定手機號碼並完成簡訊驗證。");
             ui.add_space(10.0);
         }
-        let (name, note) = ui
+        let (name, note, alias) = ui
             .add_enabled_ui(metadata_editable, |ui| form.fields.show(ui, None))
             .inner;
-        if name.changed() || note.changed() {
+        if name.changed() || note.changed() || alias.changed() {
             form.error.clear();
             if matches!(form.request_failure, Some(CreateBindFailure::NotSent(_))) {
                 form.request_failure = None;
@@ -275,6 +275,7 @@ impl BnAuthApp {
                 ui,
                 [
                     (form.fields.invalid_name, &name),
+                    (form.fields.invalid_alias, &alias),
                     (form.invalid_url, &field),
                 ],
                 submit,

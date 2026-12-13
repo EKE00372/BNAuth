@@ -846,7 +846,7 @@ impl BnAuthApp {
 
     pub(super) fn import_dialog(&mut self, ui: &mut egui::Ui, form: &mut ImportForm) -> bool {
         ui.label("接受 40 位密鑰或 74 位 WinAuth 未加密 secretdata，74位資料會自動帶入序號。");
-        let (name_field, note_field) = form.fields.show(ui, None);
+        let (name_field, note_field, alias_field) = form.fields.show(ui, None);
         ui.label("密鑰 *");
         let secret_field =
             show_material_field(ui, &mut form.secret, MaterialField::Secret).response;
@@ -886,7 +886,11 @@ impl BnAuthApp {
         if secret_changed || recovery_fields_changed {
             drop(form.take_preview());
         }
-        if name_field.changed() || note_field.changed() || secret_changed || recovery_fields_changed
+        if name_field.changed()
+            || note_field.changed()
+            || alias_field.changed()
+            || secret_changed
+            || recovery_fields_changed
         {
             form.error.clear();
         }
@@ -942,6 +946,7 @@ impl BnAuthApp {
             ui,
             [
                 (form.fields.invalid_name, &name_field),
+                (form.fields.invalid_alias, &alias_field),
                 (form.invalid_secret, &secret_field),
                 (form.invalid_serial, &serial_field),
                 (form.invalid_restore, &restore_field),

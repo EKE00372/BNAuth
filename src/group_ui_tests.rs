@@ -1232,6 +1232,7 @@ fn every_dialog_ignores_backdrop_and_escape_and_has_a_visible_close_button() {
                     fields: EntryFields {
                         name: "編輯草稿".into(),
                         description: "保留備註".into(),
+                        alias: "草稿".into(),
                         ..Default::default()
                     },
                     error: String::new(),
@@ -1361,6 +1362,7 @@ fn import_draft_and_preview_survive_outside_input_and_require_confirmation_to_sa
 #[test]
 fn manual_import_keeps_selected_group_and_allows_another_group_after_preview() {
     let mut original = list_vault(300);
+    original.authenticators[0].alias = "共用A".into();
     let target = original.groups[2].id;
     // Give the initial, preview and final groups different append positions.
     original.group_memberships[199].group_id = target;
@@ -1385,6 +1387,16 @@ fn manual_import_keeps_selected_group_and_allows_another_group_after_preview() {
     assert_eq!(ui.import().group, ui.app.model.groups[2].id);
     assert!(ui.import().preview == preview);
     assert_eq!(ui.points("9428 7082").len(), 1);
+    ui.click(ui.point("別名") + Vec2::new(0.0, 24.0));
+    ui.type_text("共用A");
+    ui.click(ui.point("確認"));
+    assert!(ui.has_invalid_border(DialogEditor::Alias));
+    assert!(ui.import().preview == preview);
+    assert_import_preview_is_read_only(&ui, &original, 0);
+    ui.click(ui.point("別名") + Vec2::new(0.0, 24.0));
+    ui.key(egui::Key::End);
+    ui.key(egui::Key::Backspace);
+    ui.type_text("a");
     ui.click(ui.point("名稱 *") + Vec2::new(0.0, 24.0));
     ui.key(egui::Key::End);
     ui.type_text("!");
@@ -1410,6 +1422,7 @@ fn manual_import_keeps_selected_group_and_allows_another_group_after_preview() {
     assert_eq!(membership.authenticator_id, added.id);
     assert_eq!(membership.group_id, target);
     assert_eq!(membership.sort_order, 101);
+    assert_eq!(added.alias, "共用a");
     assert_eq!(added.name, format!("{}!", expected.fields.name));
     assert_eq!(
         added.description,
@@ -1583,6 +1596,7 @@ fn successful_edit_and_delete_actions_still_finish_their_dialogs() {
         fields: EntryFields {
             name: "套用後名稱".into(),
             description: "套用後備註".into(),
+            alias: "新別名-A".into(),
             ..Default::default()
         },
         error: String::new(),
@@ -1593,6 +1607,7 @@ fn successful_edit_and_delete_actions_still_finish_their_dialogs() {
     let entry = ui.app.model.entry(id).unwrap();
     assert_eq!(entry.record.name, "套用後名稱");
     assert_eq!(entry.record.description, "套用後備註");
+    assert_eq!(entry.record.alias, "新別名-A");
     ui.open(Dialog::Delete(vec![id]));
     ui.click(ui.point("確認"));
     assert!(ui.app.dialog.is_none());

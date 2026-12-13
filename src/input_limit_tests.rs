@@ -10,6 +10,7 @@ use std::sync::{
 
 const WINDOW_SIZE: Vec2 = MINIMUM_SIZE;
 const INPUT_CHAR_LIMIT: usize = 128;
+const ALIAS_CHAR_LIMIT: usize = 64;
 
 fn ready_ui(name: &str, description: &str) -> (GroupUi, Arc<AtomicUsize>) {
     let mut vault = bnauth_core::VaultSnapshot::new_empty();
@@ -189,6 +190,61 @@ fn minimum_window_search_and_list_shortcuts_respect_focus_and_write_access() {
 }
 
 #[test]
+fn minimum_window_edit_keeps_invalid_alias_and_limits_typing_and_paste() {
+    let mut vault = list_vault(101);
+    vault.authenticators[0].alias = "常用A".into();
+    vault.authenticators[100].alias = "常用B".into();
+    let (mut ui, commits) = ready_with_vault(vault);
+    let before = ui.app.model.snapshot();
+    let token = ui.app.model.change_token();
+    open_edit(&mut ui);
+    let bounds = ui.dialog_content_rect();
+    for field in [
+        DialogEditor::Name,
+        DialogEditor::Description,
+        DialogEditor::Alias,
+    ] {
+        assert!(bounds.contains_rect(ui.ctx.read_response(field.id()).unwrap().rect));
+    }
+    let replace = |ui: &mut GroupUi, paste, text: &str| {
+        let field = ui.ctx.read_response(DialogEditor::Alias.id()).unwrap();
+        click(ui, field.rect.center());
+        command(ui, egui::Key::A);
+        frame(ui, vec![edit_input(paste, text)]);
+    };
+    for paste in [false, true] {
+        replace(&mut ui, paste, "全形！");
+        assert!(ui.has_invalid_border(DialogEditor::Alias));
+        click_label(&mut ui, "套用");
+        assert!(
+            matches!(&ui.app.dialog, Some(Dialog::Edit { fields: EntryFields { alias, .. }, .. }) if alias == "全形！")
+        );
+        let expected = "漢".repeat(ALIAS_CHAR_LIMIT);
+        replace(&mut ui, paste, &format!("{expected}!"));
+        frame(&mut ui, vec![egui::Event::Text("X".into())]);
+        assert!(
+            matches!(&ui.app.dialog, Some(Dialog::Edit { fields: EntryFields { alias, .. }, .. }) if alias == &expected)
+        );
+        assert!(!ui.has_invalid_border(DialogEditor::Alias));
+    }
+    click_label(&mut ui, "×");
+    assert_no_writes(&mut ui, &commits, &before, token);
+
+    open_edit(&mut ui);
+    replace(&mut ui, true, "常用B");
+    assert!(ui.has_invalid_border(DialogEditor::Alias));
+    click_label(&mut ui, "套用");
+    assert!(
+        matches!(&ui.app.dialog, Some(Dialog::Edit { fields: EntryFields { alias, .. }, .. }) if alias == "常用B")
+    );
+    replace(&mut ui, false, "常用A");
+    assert!(!ui.has_invalid_border(DialogEditor::Alias));
+    click_label(&mut ui, "套用");
+    assert!(ui.app.dialog.is_none());
+    assert_no_writes(&mut ui, &commits, &before, token);
+}
+
+#[test]
 fn megabyte_unicode_search_paste_is_bounded_before_layout_and_never_writes() {
     let (mut ui, commits) = ready_ui("原始名稱", "原始備註");
     let original = ui.current().clone();
@@ -309,6 +365,20 @@ fn megabyte_unicode_import_name_paste_is_bounded_and_keeps_draft_undo_redo() {
     assert!(ui.import().fields.name.is_empty());
     command(&mut ui, egui::Key::Y);
     assert_eq!(ui.import().fields.name, expected);
+    let alias = ui.point("別名") + Vec2::new(0.0, 24.0);
+    click(&mut ui, alias);
+    let expected_alias = "龍".repeat(ALIAS_CHAR_LIMIT);
+    frame(
+        &mut ui,
+        vec![egui::Event::Paste("龍".repeat(ALIAS_CHAR_LIMIT + 1))],
+    );
+    assert_eq!(ui.import().fields.alias, expected_alias);
+    command(&mut ui, egui::Key::A);
+    frame(
+        &mut ui,
+        vec![egui::Event::Text("虎".repeat(ALIAS_CHAR_LIMIT + 1))],
+    );
+    assert_eq!(ui.import().fields.alias, "虎".repeat(ALIAS_CHAR_LIMIT));
     click_label(&mut ui, "×");
     assert!(ui.app.dialog.is_none());
     assert_no_writes(&mut ui, &commits, &original, token);

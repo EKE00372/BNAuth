@@ -1,5 +1,5 @@
 use super::{DialogEditor, EntryFields};
-use bnauth_core::MAX_ENTRY_CHARS;
+use bnauth_core::{MAX_ALIAS_CHARS, MAX_ENTRY_CHARS};
 use eframe::egui::{self, Event, Id};
 
 impl EntryFields {
@@ -7,7 +7,7 @@ impl EntryFields {
         &mut self,
         ui: &mut egui::Ui,
         name_hint: Option<&str>,
-    ) -> (egui::Response, egui::Response) {
+    ) -> (egui::Response, egui::Response, egui::Response) {
         ui.label("名稱 *");
         let name = show(
             ui,
@@ -24,10 +24,21 @@ impl EntryFields {
             MAX_ENTRY_CHARS,
             None,
         );
+        ui.label("別名");
+        let alias = show(
+            ui,
+            &mut self.alias,
+            DialogEditor::Alias.id(),
+            MAX_ALIAS_CHARS,
+            None,
+        );
         if name.changed() {
             self.invalid_name = false;
         }
-        (name, note)
+        if alias.changed() {
+            self.invalid_alias = false;
+        }
+        (name, note, alias)
     }
 }
 

@@ -10,6 +10,7 @@ const SECOND_SECRET: &str = "3132333435363738393031323334353637383931";
 enum ImportField {
     Name,
     Description,
+    Alias,
     Secret,
     Serial,
     Restore,
@@ -20,6 +21,7 @@ impl ImportField {
         match self {
             Self::Name => "名稱 *",
             Self::Description => "備註",
+            Self::Alias => "別名",
             Self::Secret => "密鑰 *",
             Self::Serial => "序號",
             Self::Restore => "還原碼",
@@ -31,6 +33,7 @@ impl ImportField {
         match self {
             Self::Name => &form.fields.name,
             Self::Description => &form.fields.description,
+            Self::Alias => &form.fields.alias,
             Self::Secret => &form.secret,
             Self::Serial => &form.serial,
             Self::Restore => &form.restore,
@@ -44,6 +47,7 @@ fn open_fresh_import(ui: &mut GroupUi) {
     ui.advance(4);
     assert!(ui.import().fields.name.is_empty());
     assert!(ui.import().secret.is_empty());
+    assert!(ui.import().fields.alias.is_empty());
 }
 
 pub(super) fn import_ui() -> GroupUi {
@@ -104,12 +108,13 @@ pub(super) fn cursor_indices(ui: &GroupUi, id: egui::Id) -> (usize, usize) {
     (range.primary.index.0, range.secondary.index.0)
 }
 
-const UNDO_EDITS: [(ImportField, &str, &str); 2] = [
+const UNDO_EDITS: [(ImportField, &str, &str); 3] = [
     (
         ImportField::Name,
         "Original draft name",
         "Changed draft name",
     ),
+    (ImportField::Alias, "別名-A", "別名-B"),
     (ImportField::Secret, FIRST_SECRET, SECOND_SECRET),
 ];
 
@@ -170,6 +175,7 @@ fn repeated_import_sessions_reuse_editor_ids_and_release_stored_states() {
     let fields = [
         ImportField::Name,
         ImportField::Description,
+        ImportField::Alias,
         ImportField::Secret,
         ImportField::Serial,
         ImportField::Restore,

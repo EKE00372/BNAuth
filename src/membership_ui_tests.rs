@@ -18,7 +18,7 @@ fn two_selected_with_alias(search: bool, alias: &str) -> GroupUi {
     vault.validate().unwrap();
     ui.use_memory_vault(vault);
     if search {
-        ui.app.query = if alias.is_empty() { "r" } else { "shARED" }.into();
+        ui.app.query = "shARED".into();
     }
     ui.app.select_all_visible();
     assert_eq!(ui.app.selected.len(), 2);
@@ -90,7 +90,7 @@ fn alias_grows_left_from_the_copy_button_in_lists_and_searches() {
 fn remove_or_edit_prunes_only_rows_leaving_the_visible_selection_after_save() {
     for search in [false, true] {
         for retry in [false, true] {
-            let mut ui = two_selected_with_alias(search, "");
+            let mut ui = two_selected(search);
             let ids = ui.app.visible_ids();
             let original = ui.app.runtime.app.current.clone();
             let gate = gated_repository(&mut ui, 1);
@@ -110,13 +110,13 @@ fn remove_or_edit_prunes_only_rows_leaving_the_visible_selection_after_save() {
                 assert!(!ui.points("刪除驗證器").is_empty());
                 click_label(&mut ui, "編輯");
                 let Some(Dialog::Edit {
-                    fields: EntryFields { name, .. },
+                    fields: EntryFields { alias, .. },
                     ..
                 }) = &mut ui.app.dialog
                 else {
                     panic!("edit dialog")
                 };
-                *name = "Else".into();
+                *alias = "Other".into();
                 advance_visible(&mut ui, 3);
                 click_label(&mut ui, "套用");
             } else {

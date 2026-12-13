@@ -220,7 +220,7 @@ fn import_uses_current_slots_aliases_and_group_names_after_edits_and_deletion() 
     deleted.id = Uuid::new_v4();
     deleted.alias = "Released".into();
     let mut reused = source.authenticators[0].clone();
-    reused.alias = "Taken".into();
+    reused.alias = "Old".into();
     target.append_authenticator(deleted.clone(), target.groups[0].id, 0);
     target.append_authenticator(reused, target.groups[0].id, 1);
     source.append_authenticator(deleted, source.groups[0].id, 2);
@@ -259,6 +259,7 @@ fn import_uses_current_slots_aliases_and_group_names_after_edits_and_deletion() 
     assert!(saved.authenticators[1].alias.is_empty());
     assert_eq!(saved.authenticators[2].alias, "Released");
     assert_eq!(ui.app.model.rows_in_group(ui.app.group), &[0, 1, 2]);
+    assert!(!ui.app.model.alias_in_use("Old", None));
     assert!(ui.app.model.alias_in_use("Released", None));
     saved.validate().unwrap();
 }
