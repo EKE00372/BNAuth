@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 // Applies when rebasing a saved offset onto the current local clock.
 const SAVED_CLOCK_RANGE_MS: std::ops::Range<i64> = 946_684_800_000..4_133_980_800_000;
-pub(super) const MAX_RTT_MS: u64 = 4_000;
+pub const MAX_RTT_MS: u64 = 4_000;
 const CONTINUITY_TOLERANCE_MS: i128 = 1_000;
 const CONFIRM_OFFSET_MS: i128 = 5_000;
 const SAMPLE_AGREEMENT_MS: i128 = 1_000;

@@ -4,8 +4,8 @@
 //! retry timer, file writes, or ownership of the GUI's common runtime clock.
 
 use bnauth_core::clock::{
-    SampleValidationError, SyncSample, TIME_SOURCE, TimeReference, select_sample, system_now_ms,
-    validate_sample,
+    MAX_RTT_MS, SampleValidationError, SyncSample, TIME_SOURCE, TimeReference, select_sample,
+    system_now_ms, validate_sample,
 };
 use bnauth_core::{ErrorCode, OperationError};
 use serde::Deserialize;
@@ -13,8 +13,8 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 const SAMPLE_LIMIT: usize = 3;
-const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
-const ROUND_TIMEOUT: Duration = Duration::from_secs(15);
+const SAMPLE_TIMEOUT: Duration = Duration::from_millis(MAX_RTT_MS);
+const ROUND_TIMEOUT: Duration = Duration::from_millis(MAX_RTT_MS * SAMPLE_LIMIT as u64);
 const MAX_BODY: usize = 16 * 1024;
 
 #[derive(Debug)]
@@ -101,7 +101,7 @@ struct TimeReply {
     time_ms: i64,
 }
 
-/// Performs at most three samples within one fifteen-second round. The caller
+/// Each request is capped by the valid RTT and the remaining round budget. The caller
 /// coalesces concurrent manual/import triggers and applies a success in memory.
 pub fn synchronize(reference: Option<TimeReference>) -> Result<SyncSample, SyncFailure> {
     let started = Instant::now();
@@ -306,27 +306,25 @@ mod tests {
         let error = collect_samples(
             None,
             |timeout| {
-                assert_eq!(timeout, SAMPLE_TIMEOUT);
+                assert_eq!(timeout, Duration::from_secs(4));
                 let attempt = calls.get();
                 calls.set(attempt + 1);
+                let start_ms = elapsed_ms.get();
                 if attempt < 2 {
-                    elapsed_ms.set(elapsed_ms.get() + 5_000);
+                    elapsed_ms.set(start_ms + MAX_RTT_MS);
                     Err(SampleFailure::sample(ErrorCode::retry_connection()))
                 } else {
-                    elapsed_ms.set(elapsed_ms.get() + 20);
-                    Err(clock_jump_failure(base, 10_000))
+                    elapsed_ms.set(start_ms + 20);
+                    Err(clock_jump_failure(base, start_ms))
                 }
             },
             || Duration::from_millis(elapsed_ms.get()),
         )
         .unwrap_err();
         assert_eq!(calls.get(), 3);
-        assert_eq!(elapsed_ms.get(), 10_020);
+        assert_eq!(elapsed_ms.get(), 8_020);
         assert!(error.is_clock_discontinuity());
-        assert_eq!(
-            error.into_message(),
-            "E13：時間偏差過大，請重新校時"
-        );
+        assert_eq!(error.into_message(), "E13：時間偏差過大，請重新校時");
     }
 
     #[test]
@@ -365,16 +363,13 @@ mod tests {
             || {
                 ticks.set(ticks.get() + 1);
                 if ticks.get() == 1 {
-                    Duration::from_millis(12_500)
+                    Duration::from_millis(9_500)
                 } else {
-                    Duration::from_millis(15_001)
+                    Duration::from_millis(12_001)
                 }
             },
         );
-        assert_eq!(
-            result.unwrap_err().into_message(),
-            "E11：連線異常，請重試"
-        );
+        assert_eq!(result.unwrap_err().into_message(), "E11：連線異常，請重試");
     }
 
     #[test]
