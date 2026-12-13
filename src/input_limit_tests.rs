@@ -9,7 +9,7 @@ use std::sync::{
 };
 
 const WINDOW_SIZE: Vec2 = MINIMUM_SIZE;
-const INPUT_CHAR_LIMIT: usize = 256;
+const INPUT_CHAR_LIMIT: usize = 128;
 
 fn ready_ui(name: &str, description: &str) -> (GroupUi, Arc<AtomicUsize>) {
     let mut vault = bnauth_core::VaultSnapshot::new_empty();
@@ -353,7 +353,7 @@ fn existing_names_and_notes_at_char_limit_survive_undo_and_unchanged_apply_witho
 }
 
 #[test]
-fn search_256_scalar_boundary_preserves_unicode_and_lowercase_expansion() {
+fn search_128_scalar_boundary_preserves_unicode_and_lowercase_expansion() {
     for name in [
         "A".repeat(INPUT_CHAR_LIMIT),
         "中文🧪é".chars().cycle().take(INPUT_CHAR_LIMIT).collect(),
@@ -363,7 +363,7 @@ fn search_256_scalar_boundary_preserves_unicode_and_lowercase_expansion() {
         let original = ui.current().clone();
         let token = ui.app.model.change_token();
         click_label(&mut ui, "根據名稱查找");
-        // U+0130 lowercases to two scalars (i + combining dot). The 256-scalar
+        // U+0130 lowercases to two scalars (i + combining dot). The 128-scalar
         // search boundary applies to the entered query after that expansion.
         let query = name.to_lowercase();
         assert_eq!(query.chars().count(), INPUT_CHAR_LIMIT);
@@ -498,7 +498,7 @@ fn ime_empty_commit_then_undo_and_paste_keeps_event_order_and_input_limit() {
 
         // Native Windows composition can remain active across idle frames.
         // Commit clears it, Undo restores the settled short preedit, and the
-        // following paste therefore uses the ordinary 256-scalar input cap.
+        // following paste therefore uses the ordinary 128-scalar input cap.
         let modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
         frame(
             &mut ui,

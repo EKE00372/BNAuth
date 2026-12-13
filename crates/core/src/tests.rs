@@ -273,9 +273,9 @@ fn snapshot_rejects_relationship_corruption_and_unsupported_parameters() {
 #[test]
 fn editor_limits_are_enforced_for_vault_and_backup_files() {
     let mut vault = one_entry();
-    vault.authenticators[0].name = "甲".repeat(256);
-    vault.authenticators[0].description = "😀".repeat(256);
-    vault.authenticators[0].alias = "𠮷".repeat(256);
+    vault.authenticators[0].name = "甲".repeat(128);
+    vault.authenticators[0].description = "😀".repeat(128);
+    vault.authenticators[0].alias = "𠮷".repeat(64);
     let group = vault.export_group(vault.groups[0].id).unwrap();
     let corrupt = ErrorCode::CorruptFile.notice().to_string();
     for (mut file, is_group) in [(vault.clone(), false), (group, true)] {
@@ -359,13 +359,13 @@ fn membership_and_alias_integrity_in_external_files() {
         "！",
         "α",
         "🙂",
-        &"甲".repeat(257),
+        &"甲".repeat(65),
     ] {
         let mut invalid = two.clone();
         invalid.authenticators[1].alias = alias.into();
         assert!(invalid.validate().is_err(), "{alias}");
     }
-    assert!(validate_alias(&"简".repeat(256)).is_ok());
+    assert!(validate_alias(&"简".repeat(64)).is_ok());
     assert_invalid(&two, |v| {
         v.authenticators[1].secret = two.authenticators[0].secret.clone()
     });

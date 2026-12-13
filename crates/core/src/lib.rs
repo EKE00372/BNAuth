@@ -39,8 +39,8 @@ pub const DEFAULT_GROUP_NAME: &str = "預設";
 pub const READ_ONLY_UPDATE_NOTICE: &str = "設定檔處於唯讀狀態，僅能查看和匯出。";
 pub const WRITE_FAILED_NOTICE: &str = ErrorCode::WriteFailed.description();
 
-pub const MAX_ENTRY_CHARS: usize = 256;
-pub const MAX_ALIAS_CHARS: usize = 256;
+pub const MAX_ENTRY_CHARS: usize = 128;
+pub const MAX_ALIAS_CHARS: usize = 64;
 pub const MISSING_ENTRY_NAME: &str = "請輸入名稱。";
 pub const GROUP_NAME_UNITS: usize = 24;
 pub const TIME_SOURCE: &str = "https://authenticator-rest-api.bnet-identity.blizzard.net/v1/time";

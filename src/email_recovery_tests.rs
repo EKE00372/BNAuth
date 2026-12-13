@@ -164,6 +164,7 @@ fn email_recovery_saves_a_valid_secret_before_showing_success() {
     draw(&mut ui);
     // Both fields scroll horizontally, so their text centers can be outside the clip.
     ui.text_bottom_relative_to_clip(&long_email);
+    ui.text_bottom_relative_to_clip(&long_email[..128]);
     replace(&mut ui, DialogEditor::RecoveryEmail, EMAIL);
     assert!(!ui.has_invalid_border(DialogEditor::RecoveryEmail));
     let long_serial = format!("{SERIAL}3");
