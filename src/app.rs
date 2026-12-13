@@ -1,5 +1,5 @@
 use crate::model::{Entry, GroupDraft, GroupEditError, VaultModel};
-use crate::runtime::{EntryFields, ListEdit, PendingSave};
+use crate::runtime::{AddAction, EntryFields, ListEdit, PendingSave};
 use bnauth_core::{MAX_ENTRY_CHARS, READ_ONLY_UPDATE_NOTICE, Uuid};
 #[path = "app_runtime.rs"]
 mod app_runtime;
@@ -1314,6 +1314,15 @@ impl BnAuthApp {
                         });
                     if can_add {
                         let menu = egui::Popup::menu(&add);
+                        if add.clicked() && !menu.is_open() {
+                            if let Err(error) = self
+                                .runtime
+                                .check_add_access(AddAction::Menu(menu.get_id()))
+                            {
+                                self.warn(error);
+                            }
+                            return;
+                        }
                         menu.align(egui::emath::RectAlign::TOP_END).show(|ui| {
                             if ui.button("從密鑰恢復").clicked() {
                                 self.edit(ui.ctx(), None);
@@ -1736,6 +1745,8 @@ impl BnAuthApp {
         if keep {
             self.dialog = Some(dialog);
         } else {
+            // Drop the pending check with the form so a late reply cannot send a request.
+            self.runtime.add_check = None;
             DialogEditor::reset_all(ctx);
         }
     }
@@ -1815,6 +1826,7 @@ impl BnAuthApp {
             || ctx.memory(|m| m.focused().is_none() && !m.had_focus_last_frame(search.id));
         if list_has_input
             && self.dialog.is_none()
+            && self.runtime.add_check.is_none()
             && !drag_active
             && !ctx.any_popup_open()
         {

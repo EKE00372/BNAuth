@@ -65,7 +65,11 @@ pub(super) fn click(ui: &mut GroupUi, label: &str) -> FrameOutput {
         .into_iter()
         .max_by(|a, b| a.y.total_cmp(&b.y))
         .unwrap_or_else(|| panic!("No visible text: {label}"));
-    click_at(ui, point)
+    let mut result = click_at(ui, point);
+    if matches!(label, "＋ 新增" | "開始恢復" | "建立並綁定") {
+        result.extend(until(ui, |ui| ui.app.runtime.add_check.is_none()));
+    }
+    result
 }
 
 pub(super) fn click_at(ui: &mut GroupUi, point: Pos2) -> FrameOutput {

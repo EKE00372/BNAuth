@@ -182,7 +182,8 @@ impl BnAuthApp {
             form.request_failure,
             Some(CreateBindFailure::Uncertain(_) | CreateBindFailure::AccountSetupRequired(_))
         );
-        let editable = !waiting && !self.runtime.close_requested;
+        let editable =
+            !waiting && !self.runtime.close_requested && self.runtime.add_check.is_none();
         let metadata_editable = editable && !received && !needs_restart;
         if !received && !needs_restart {
             ui.colored_label(RED, "建立前請先在 Battle.net 綁定手機號碼並完成簡訊驗證。");
@@ -253,24 +254,15 @@ impl BnAuthApp {
                     Ok(token) => {
                         form.invalid_url = false;
                         form.error.clear();
-                        let destination = target
-                            .and_then(|target| target.prepare(self.runtime.vault_for_add()?));
-                        if !form.fields.invalid() {
-                            match destination {
-                                Err(error) => form.error = error,
-                                Ok(destination) => {
-                                    if let Err(error) =
-                                        form.start(&self.runtime, &self.model, token, destination)
-                                    {
-                                        if ErrorCode::FileTooLarge.matches_message(&error) {
-                                            form.error = error;
-                                        } else {
-                                            form.request_failure =
-                                                Some(CreateBindFailure::NotSent(error));
-                                        }
-                                    }
-                                }
-                            }
+                        let result = target.and_then(|target| {
+                            self.runtime.check_online_add(target, |destination| {
+                                AddAction::Bind(token, destination)
+                            })
+                        });
+                        if !form.fields.invalid()
+                            && let Err(error) = result
+                        {
+                            form.error = error;
                         }
                     }
                     Err(error) => {

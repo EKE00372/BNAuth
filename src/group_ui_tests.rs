@@ -168,6 +168,41 @@ impl DiskVault {
         }
         ui
     }
+
+    fn set_read_only(&self, read_only: bool) {
+        let mut permissions = self.permissions.clone();
+        if read_only {
+            permissions.set_readonly(true);
+        }
+        std::fs::set_permissions(&self.path, permissions).unwrap();
+        assert_eq!(
+            std::fs::metadata(&self.path)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            read_only
+        );
+    }
+
+    fn assert_add_blocked(&self, ui: &GroupUi) {
+        let runtime = &ui.app.runtime;
+        assert!(runtime.app.repository_state.read_only);
+        assert!(!runtime.app.repository_state.growth_limited);
+        assert!(runtime.add_check.is_none());
+        assert!(!runtime.app.has_pending() && !runtime.app.saving);
+        assert!(ui.app.dialog.is_none());
+        for label in ["從密鑰恢復", "從 Email 恢復", "建立並綁定"] {
+            assert!(ui.points(label).is_empty(), "{label}");
+        }
+        assert_eq!(ui.points(READ_ONLY_UPDATE_NOTICE).len(), 1);
+        assert!(text_is_red(ui, READ_ONLY_UPDATE_NOTICE));
+        assert_eq!(ui.points("重新讀取").len(), 1);
+        assert_eq!(runtime.app.current.as_deref(), Some(&self.original));
+        assert_eq!(
+            std::fs::read(&self.path).unwrap(),
+            *bnauth_adapters::native::encode(&self.original).unwrap()
+        );
+    }
 }
 
 #[cfg(windows)]

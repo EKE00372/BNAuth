@@ -183,6 +183,7 @@ pub fn counted_runtime(
     let runtime = crate::runtime::RuntimeState {
         ui_ctx: Default::default(),
         app,
+        add_check: None,
         recovery_dispatch: None,
         bind_dispatch: None,
         path: Default::default(),

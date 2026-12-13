@@ -291,6 +291,23 @@ impl Repository {
                 .current
                 .is_some_and(|file| file.stamp.size == native::MAX_FILE)
     }
+    /// Probe access before adding an entry without changing state if the user cancels.
+    pub fn check_write_access(&self) -> Result<bool, String> {
+        if self.is_read_only() || self.blocked {
+            return Ok(false);
+        }
+        let access = self.check_primary_path().and_then(|primary| {
+            if primary.is_some_and(|info| info.read_only) {
+                return Ok(false);
+            }
+            platform::directory_write_access(&self.canonical_parent).map_err(write_io_error)?;
+            Ok(self.current.is_none() || !platform::replacement_denied(&self.path))
+        });
+        match access {
+            Err(error) if ErrorCode::PermissionDenied.matches_message(&error) => Ok(false),
+            result => result,
+        }
+    }
     /// Only the verified primary controls which operations can start. A failed
     /// save, a retained draft or the size of a backup cannot change this state.
     pub fn is_growth_limited(&self) -> bool {
@@ -1273,6 +1290,12 @@ mod platform {
     }
     pub fn save_access_denied(_: &Path, _: &Path) -> bool {
         true
+    }
+    pub fn replacement_denied(_: &Path) -> bool {
+        true
+    }
+    pub fn directory_write_access(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("不支援的平台。"))
     }
     pub fn create_temp(_: &Path, _: bool) -> std::io::Result<File> {
         Err(std::io::Error::other("不支援的平台。"))

@@ -176,7 +176,7 @@ impl BnAuthApp {
 
     pub(super) fn email_recovery_dialog(&mut self, ui: &mut egui::Ui, form: &mut Form) -> bool {
         let recovering = form.in_progress();
-        let editable = !self.runtime.close_requested;
+        let editable = !self.runtime.close_requested && self.runtime.add_check.is_none();
         ui.label("憑帳號 Email、序列號和還原碼，取回綁定於該帳號的驗證器。");
         let (email_field, serial_field, restore_field) = ui
             .add_enabled_ui(editable && !recovering, |ui| {
@@ -264,10 +264,11 @@ impl BnAuthApp {
                 && !form.invalid_restore
                 && let Ok(Some(serial)) = serial
             {
-                let destination =
-                    target.and_then(|target| target.prepare(self.runtime.vault_for_add()?));
-                let result = destination
-                    .and_then(|destination| form.start(&self.runtime, serial, destination));
+                let result = target.and_then(|target| {
+                    self.runtime.check_online_add(target, |destination| {
+                        AddAction::Recover(serial, destination)
+                    })
+                });
                 if !form.fields.invalid()
                     && let Err(error) = result
                 {

@@ -1,7 +1,7 @@
 use crate::otp_cache::PreviewCode;
 use bnauth_app::{Application, CommitOutcome, Repository};
 use bnauth_core::{
-    ImportPreview, RecoveryTarget, TimeSyncRecord, Uuid, VaultSnapshot,
+    ImportPreview, RecoveryDestination, RecoveryTarget, TimeSyncRecord, Uuid, VaultSnapshot,
     clock::{ClockStatus, RuntimeClock, SyncSample},
 };
 use eframe::egui::{
@@ -31,6 +31,10 @@ fn disk_outcome(saved: bnauth_adapters::storage::CommitOutcome) -> CommitOutcome
 }
 
 impl Repository for DiskRepository {
+    fn check_write_access(&self) -> Result<bool, String> {
+        self.0.check_write_access()
+    }
+
     fn state(&self) -> bnauth_app::RepositoryState {
         bnauth_app::RepositoryState {
             cleanup_required: self.0.cleanup_required(),
@@ -405,6 +409,20 @@ pub(crate) fn poll_backup<T>(rx: &mut Option<FileReceiver<T>>) -> Option<(Option
     }
 }
 
+pub(crate) enum AddAction {
+    Menu(eframe::egui::Id),
+    Recover(bnauth_core::SubmittedSerial, RecoveryDestination),
+    Bind(
+        bnauth_adapters::create_bind::SessionToken,
+        RecoveryDestination,
+    ),
+}
+
+pub(crate) struct AddCheck {
+    pub action: AddAction,
+    pub reply: Receiver<Result<bool, String>>,
+}
+
 pub(crate) enum PendingSave {
     Create,
     Edit(ListEdit),
@@ -419,6 +437,7 @@ pub(crate) enum PendingSave {
 pub struct RuntimeState {
     pub ui_ctx: Context,
     pub app: Application,
+    pub(crate) add_check: Option<AddCheck>,
     #[cfg(test)]
     pub(crate) recovery_dispatch: Option<crate::app::email_recovery::Dispatch>,
     #[cfg(test)]
@@ -452,6 +471,21 @@ impl RuntimeState {
             return Err("請先確認資料檔可保存。");
         }
         self.app.current.as_deref().ok_or("資料檔尚未開啟。")
+    }
+
+    pub(crate) fn check_add_access(&mut self, action: AddAction) -> Result<(), String> {
+        let reply = self.app.check_write_access()?;
+        self.add_check = Some(AddCheck { action, reply });
+        Ok(())
+    }
+
+    pub(crate) fn check_online_add(
+        &mut self,
+        target: RecoveryTarget<'_>,
+        action: impl FnOnce(RecoveryDestination) -> AddAction,
+    ) -> Result<(), String> {
+        let destination = target.prepare(self.vault_for_add()?)?;
+        self.check_add_access(action(destination))
     }
 
     /// Merge the pending clock into a local edit. Remember its origin until save or discard.
@@ -586,6 +620,7 @@ impl RuntimeState {
         Self {
             ui_ctx,
             app,
+            add_check: None,
             #[cfg(test)]
             recovery_dispatch: None,
             #[cfg(test)]

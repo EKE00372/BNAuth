@@ -481,6 +481,40 @@ fn binding_waits_for_its_reply_and_requires_explicit_abandon_after_success() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn binding_rechecks_the_open_primary_after_filling_the_form() {
+    let disk = DiskVault::new();
+    let mut ui = disk.open(draw);
+    let (senders, requests) = mock_replies(&mut ui, 1);
+    open_form(&mut ui);
+    fill_metadata(&mut ui);
+    replace(&mut ui, DialogEditor::CreateBindUrl, CALLBACK);
+    disk.set_read_only(true);
+    click(&mut ui, "建立並綁定");
+    disk.assert_add_blocked(&ui);
+    assert_eq!(requests.get(), 0);
+
+    disk.set_read_only(false);
+    click(&mut ui, "重新讀取");
+    until(&mut ui, |ui| {
+        ui.app.runtime.app.phase == bnauth_app::Phase::Ready
+    });
+    assert!(ui.app.runtime.app.repository_state.allows_growth());
+    assert!(ui.points(READ_ONLY_UPDATE_NOTICE).is_empty());
+    assert_eq!(requests.get(), 0);
+    submit(&mut ui);
+    assert_eq!(requests.get(), 1);
+    senders[0].send(Ok(fixture())).unwrap();
+    until(&mut ui, |ui| !ui.points("確認").is_empty());
+    click(&mut ui, "確認");
+    until(&mut ui, |ui| {
+        ui.current().revision == disk.original.revision + 1
+    });
+    assert_eq!(ui.current().authenticators[0].alias, ALIAS);
+    assert_eq!(requests.get(), 1);
+}
+
 fn assert_bound_metadata(record: &Authenticator) {
     assert_eq!(record.alias, ALIAS);
     assert_eq!(record.serial.as_deref(), Some("US123456789012"));

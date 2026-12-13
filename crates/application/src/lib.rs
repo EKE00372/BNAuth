@@ -31,6 +31,11 @@ impl RepositoryState {
     }
 }
 pub trait Repository {
+    /// Check current permissions without opening the vault again or staging a write.
+    fn check_write_access(&self) -> Result<bool, String> {
+        Ok(self.state().allows_writes())
+    }
+
     /// Validate the complete candidate before writing; failure must retain the
     /// last acknowledged snapshot and report any unresolved transaction state.
     fn commit(&mut self, candidate: &VaultSnapshot) -> Result<CommitOutcome, String>;
@@ -49,6 +54,7 @@ type OpenedVault = (VaultSnapshot, Box<VaultIndex>);
 
 enum Command {
     Open,
+    CheckWriteAccess(Sender<Result<bool, String>>),
     Save(Arc<VaultSnapshot>),
     DeferCleanup,
     Cleanup,
@@ -122,6 +128,16 @@ impl Application {
                             Ok((loaded, state))
                         }))
                     }
+                    Command::CheckWriteAccess(reply) => {
+                        let repo = repository
+                            .as_ref()
+                            .expect("Access check follows a successful Open");
+                        // A dismissed menu or form no longer needs this answer.
+                        if reply.send(repo.check_write_access()).is_ok() {
+                            notify();
+                        }
+                        continue;
+                    }
                     Command::Save(candidate) => {
                         let repo = repository.as_mut().expect("Save follows a successful Open");
                         let result = repo.commit(&candidate);
@@ -168,6 +184,13 @@ impl Application {
         }
         app
     }
+    pub fn check_write_access(&self) -> Result<Receiver<Result<bool, String>>, String> {
+        self.require_repository()?;
+        let (reply, result) = mpsc::channel();
+        self.send(Command::CheckWriteAccess(reply))?;
+        Ok(result)
+    }
+
     /// On `Err`, preflight rejected the save before calling `take_candidate`.
     /// On `Ok`, the application owns the draft and keeps any send error for retry.
     /// Only `poll` can confirm that the worker saved it.
@@ -304,7 +327,7 @@ impl Application {
     fn send(&self, command: Command) -> Result<(), String> {
         self.tx.send(command).map_err(|error| {
             let code = match error.0 {
-                Command::Open => ErrorCode::ReadFailed,
+                Command::Open | Command::CheckWriteAccess(_) => ErrorCode::ReadFailed,
                 Command::Cleanup => ErrorCode::DeleteFailed,
                 _ => ErrorCode::WriteFailed,
             };

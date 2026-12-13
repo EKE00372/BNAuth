@@ -4,6 +4,7 @@ use bnauth_core::clock::{ClockObservation, RuntimeClock};
 impl BnAuthApp {
     pub(super) fn reload_with_clock_cancel(&mut self) -> Result<(), String> {
         self.runtime.app.reload()?;
+        self.runtime.add_check = None;
         self.observe_shared_clock(ClockObservation::now());
         self.cancel_clock_work();
         Ok(())
@@ -77,6 +78,7 @@ impl BnAuthApp {
     pub(super) fn save_shared_clock_if_ready(&mut self) {
         let runtime = &mut self.runtime;
         if runtime.app.phase != bnauth_app::Phase::Ready
+            || runtime.add_check.is_some()
             || runtime.app.shows_save_status()
             || !runtime.app.repository_state.allows_writes()
             || runtime.file_job_in_progress()

@@ -254,6 +254,73 @@ pub(super) fn show_serial_and_restore(
 }
 
 impl BnAuthApp {
+    fn poll_add_check(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+
+        let Some(check) = self.runtime.add_check.take() else {
+            return;
+        };
+        let cancelled_menu = matches!(check.action, AddAction::Menu(_))
+            && (self.dialog.is_some()
+                || ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                        || i.pointer.any_pressed()
+                }));
+        if cancelled_menu || self.runtime.close_requested {
+            return;
+        }
+        let access = match check.reply.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                self.runtime.add_check = Some(check);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err(ErrorCode::ReadFailed.notice().to_string()),
+        };
+        match access {
+            Ok(true) => {}
+            Ok(false) => {
+                self.runtime.app.repository_state.read_only = true;
+                self.cancel_clock_work();
+                if self.dialog.take().is_some() {
+                    DialogEditor::reset_all(ctx);
+                }
+                return;
+            }
+            Err(error) => {
+                match &mut self.dialog {
+                    Some(Dialog::EmailRecovery(form)) => form.error = error,
+                    Some(Dialog::CreateBind(form)) => form.error = error,
+                    _ => self.warn(error),
+                }
+                return;
+            }
+        }
+        match (check.action, &mut self.dialog) {
+            (AddAction::Menu(id), None) => {
+                egui::Popup::open_id(ctx, id);
+                ctx.request_discard("Measure the add menu before painting");
+            }
+            (AddAction::Recover(serial, destination), Some(Dialog::EmailRecovery(form))) => {
+                if let Err(error) = form.start(&self.runtime, serial, destination) {
+                    form.error = error;
+                }
+            }
+            (AddAction::Bind(token, destination), Some(Dialog::CreateBind(form))) => {
+                if let Err(error) = form.start(&self.runtime, &self.model, token, destination) {
+                    if ErrorCode::FileTooLarge.matches_message(&error) {
+                        form.error = error;
+                    } else {
+                        form.request_failure = Some(
+                            bnauth_adapters::create_bind::CreateBindFailure::NotSent(error),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn begin_time_sync(&mut self) {
         self.begin_time_sync_for(true);
     }
@@ -538,6 +605,8 @@ impl BnAuthApp {
             Some(Dialog::CreateBind(form)) => form.poll(&self.runtime, ctx),
             _ => {}
         }
+        // Include any calibration received during the write-access check in the size estimate.
+        self.poll_add_check(ctx);
         if sync_after_commit {
             self.begin_time_sync_for(false);
         }

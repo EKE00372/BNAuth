@@ -430,6 +430,51 @@ fn add_menu_blocks_all_three_methods_for_size_limited_and_read_only_vaults() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn add_menu_and_email_submission_recheck_the_open_primary_and_reload_access() {
+    let disk = DiskVault::new();
+    let mut ui = disk.open(draw);
+    let (sender, requests) = mock_reply(&mut ui);
+    for action in ["＋ 新增", "開始恢復"] {
+        if action == "開始恢復" {
+            open_form(&mut ui);
+            fill_recovery_material(&mut ui);
+            fill_recovery_name(&mut ui);
+        }
+        disk.set_read_only(true);
+        click(&mut ui, action);
+        disk.assert_add_blocked(&ui);
+        assert_eq!(requests.get(), 0);
+
+        if action == "＋ 新增" {
+            click(&mut ui, "重新讀取");
+            until(&mut ui, |ui| {
+                ui.app.runtime.app.phase == bnauth_app::Phase::Ready
+            });
+            disk.assert_add_blocked(&ui);
+        }
+        disk.set_read_only(false);
+        click(&mut ui, "重新讀取");
+        until(&mut ui, |ui| {
+            ui.app.runtime.app.phase == bnauth_app::Phase::Ready
+        });
+        assert!(ui.app.runtime.app.repository_state.allows_growth());
+        assert!(ui.points(READ_ONLY_UPDATE_NOTICE).is_empty());
+        assert_eq!(requests.get(), 0);
+    }
+    submit(&mut ui);
+    assert_eq!(requests.get(), 1);
+    send_seed(&sender);
+    until(&mut ui, |ui| !ui.points("確認").is_empty());
+    click(&mut ui, "確認");
+    until(&mut ui, |ui| {
+        ui.current().revision == disk.original.revision + 1
+    });
+    assert_eq!(ui.current().authenticators[0].name, NAME);
+    assert_eq!(requests.get(), 1);
+}
+
 #[test]
 fn email_recovery_requires_explicit_confirmation_for_a_different_seed() {
     let original = crate::test_support::with_credentials(

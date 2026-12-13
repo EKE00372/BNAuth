@@ -205,6 +205,82 @@ fn assert_primary_is_read_only(path: &Path) {
 }
 
 #[test]
+fn check_write_access_observes_live_attributes_without_changing_the_guard_or_state() {
+    let dir = TestDirectory::new();
+    let (mut repo, _) = Repository::open(dir.vault()).unwrap();
+    assert!(repo.check_write_access().unwrap());
+    assert!(!dir.vault().exists());
+    let saved = repo.commit(&empty()).unwrap().snapshot;
+    assert!(repo.check_write_access().unwrap());
+
+    let original = fs::metadata(dir.vault()).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(dir.vault(), read_only.clone()).unwrap();
+    let access = repo.check_write_access();
+    fs::set_permissions(dir.vault(), original.clone()).unwrap();
+    assert!(!access.unwrap());
+    assert!(!repo.is_read_only());
+    assert!(repo.check_write_access().unwrap());
+    repo.assert_acknowledged(&saved);
+    assert_primary_is_read_only(&dir.vault());
+    assert!(find_remnants(&dir.0).unwrap().is_empty());
+    drop(repo);
+
+    // Restoring access to a vault opened read-only still requires a reload.
+    fs::set_permissions(dir.vault(), read_only).unwrap();
+    let (repo, _) = Repository::open(dir.vault()).unwrap();
+    fs::set_permissions(dir.vault(), original).unwrap();
+    assert!(!repo.check_write_access().unwrap());
+    assert!(repo.is_read_only());
+}
+
+fn change_test_acl(path: &Path, args: [&str; 2]) {
+    let result = Command::new("icacls.exe")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn check_write_access_detects_lost_directory_create_rights_with_or_without_a_primary() {
+    for existing in [false, true] {
+        let dir = TestDirectory::new();
+        let (mut repo, _) = Repository::open(dir.vault()).unwrap();
+        if existing {
+            repo.commit(&empty()).unwrap();
+        }
+        // WD on this test directory alone denies FILE_ADD_FILE.
+        change_test_acl(&dir.0, ["/deny", "*S-1-1-0:(WD)"]);
+        let access = repo.check_write_access();
+        change_test_acl(&dir.0, ["/remove:d", "*S-1-1-0"]);
+        assert!(!access.unwrap());
+        assert!(!repo.is_read_only());
+        assert!(repo.check_write_access().unwrap());
+        assert_eq!(dir.vault().exists(), existing);
+        assert!(find_remnants(&dir.0).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn check_write_access_detects_lost_replacement_rights_while_holding_the_primary() {
+    let dir = TestDirectory::new();
+    let (mut repo, _) = Repository::open(dir.vault()).unwrap();
+    let saved = repo.commit(&empty()).unwrap().snapshot;
+    change_test_acl(&dir.0, ["/deny", "*S-1-1-0:(DC)"]);
+    change_test_acl(&dir.vault(), ["/deny", "*S-1-1-0:(DE)"]);
+    let access = repo.check_write_access();
+    change_test_acl(&dir.vault(), ["/remove:d", "*S-1-1-0"]);
+    change_test_acl(&dir.0, ["/remove:d", "*S-1-1-0"]);
+    assert!(!access.unwrap());
+    assert!(repo.check_write_access().unwrap());
+    repo.assert_acknowledged(&saved);
+    assert_primary_is_read_only(&dir.vault());
+}
+
+#[test]
 fn primary_guard_allows_reads_blocks_changes_and_releases_on_repository_drop() {
     let dir = TestDirectory::new();
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
@@ -344,6 +420,11 @@ fn first_create_never_overwrites_a_file_created_after_open() {
         let dir = TestDirectory::new();
         let (mut repo, _) = Repository::open(dir.vault()).unwrap();
         fs::write(dir.vault(), &external).unwrap();
+        assert!(
+            repo.check_write_access()
+                .unwrap_err()
+                .contains("已由其他程式建立")
+        );
         assert!(
             repo.commit(&empty())
                 .unwrap_err()
