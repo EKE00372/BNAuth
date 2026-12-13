@@ -1,5 +1,5 @@
 //! Serialized background commits. The UI sees only acknowledged snapshots.
-use bnauth_core::{ErrorCode, VaultSnapshot};
+use bnauth_core::{ErrorCode, ValidatedBackup, VaultIndex, VaultSnapshot};
 use std::sync::{
     Arc,
     mpsc::{self, Receiver, Sender},
@@ -29,15 +29,6 @@ pub trait Repository {
     /// Validate the complete candidate before writing; failure must retain the
     /// last acknowledged snapshot and report any unresolved transaction state.
     fn commit(&mut self, candidate: &VaultSnapshot) -> Result<CommitOutcome, String>;
-    /// Edits to an acknowledged vault have already checked their changed rows,
-    /// ordering and capacity. The worker still checks the revision and live clock.
-    fn commit_edit(&mut self, candidate: &VaultSnapshot) -> Result<CommitOutcome, String> {
-        self.commit(candidate)
-    }
-    /// The backup's groups and records were validated before displaying the preview.
-    fn restore_from_preview(&mut self, candidate: &VaultSnapshot) -> Result<CommitOutcome, String> {
-        self.commit(candidate)
-    }
     /// Leave ordinary save residue for startup cleanup without touching the files now.
     fn defer_cleanup(&mut self) {}
     /// Retry residue removal only. This must never commit or advance a revision.
@@ -47,26 +38,21 @@ pub trait Repository {
         RepositoryState::default()
     }
 }
-pub type OpenResult = Result<(Box<dyn Repository>, Option<VaultSnapshot>), String>;
-pub type Factory = Box<dyn Fn() -> OpenResult + Send>;
+pub type OpenResult<T = VaultSnapshot> = Result<(Box<dyn Repository>, Option<T>), String>;
+pub type Factory<T = VaultSnapshot> = Box<dyn Fn() -> OpenResult<T> + Send>;
+type OpenedVault = (VaultSnapshot, Box<VaultIndex>);
 
 enum Command {
     Open,
-    Save(Arc<VaultSnapshot>, bool, SaveMode),
+    Save(Arc<VaultSnapshot>),
     DeferCleanup,
     Cleanup,
     Stop,
 }
 enum Response {
-    Opened(Result<(Option<VaultSnapshot>, RepositoryState), String>),
-    Saved(Result<CommitOutcome, String>, bool, RepositoryState),
+    Opened(Result<(Option<OpenedVault>, RepositoryState), String>),
+    Saved(Result<CommitOutcome, String>, RepositoryState),
     Cleaned(Result<(), String>, RepositoryState),
-}
-#[derive(Clone, Copy)]
-enum SaveMode {
-    Commit,
-    Edit,
-    RestorePreview,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -77,8 +63,8 @@ pub enum Phase {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
-    Loaded,
-    Committed { calibrate_if_needed: bool },
+    Loaded(Option<Box<VaultIndex>>),
+    Committed,
     Cleaned,
     Failed,
 }
@@ -95,14 +81,26 @@ pub struct Application {
     pub warning: Option<String>,
     pub repository_state: RepositoryState,
     /// The worker borrows this snapshot through a shared handle for each save attempt.
-    pending: Option<(Arc<VaultSnapshot>, bool, SaveMode)>,
+    pending: Option<Arc<VaultSnapshot>>,
 }
 impl Application {
     pub fn start(factory: Factory) -> Self {
-        Self::start_with_notify(factory, || {})
+        Self::start_with_notify(
+            Box::new(move || {
+                let (repository, snapshot) = factory()?;
+                let loaded = snapshot
+                    .map(|v| ValidatedBackup::new(v, false))
+                    .transpose()?;
+                Ok((repository, loaded))
+            }),
+            || {},
+        )
     }
 
-    pub fn start_with_notify(factory: Factory, notify: impl Fn() + Send + 'static) -> Self {
+    pub fn start_with_notify(
+        factory: Factory<ValidatedBackup>,
+        notify: impl Fn() + Send + 'static,
+    ) -> Self {
         let (tx, requests) = mpsc::channel();
         let (results, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
@@ -111,23 +109,18 @@ impl Application {
                 let response = match command {
                     Command::Open => {
                         repository = None;
-                        Response::Opened(match factory() {
-                            Ok((repo, snapshot)) => {
-                                let state = repo.state();
-                                repository = Some(repo);
-                                Ok((snapshot, state))
-                            }
-                            Err(error) => Err(error),
-                        })
+                        Response::Opened(factory().and_then(|(repo, snapshot)| {
+                            let loaded =
+                                snapshot.map(ValidatedBackup::into_full_parts).transpose()?;
+                            let state = repo.state();
+                            repository = Some(repo);
+                            Ok((loaded, state))
+                        }))
                     }
-                    Command::Save(candidate, calibrate_if_needed, mode) => {
+                    Command::Save(candidate) => {
                         let repo = repository.as_mut().expect("Save follows a successful Open");
-                        let result = match mode {
-                            SaveMode::Commit => repo.commit(&candidate),
-                            SaveMode::Edit => repo.commit_edit(&candidate),
-                            SaveMode::RestorePreview => repo.restore_from_preview(&candidate),
-                        };
-                        Response::Saved(result, calibrate_if_needed, repo.state())
+                        let result = repo.commit(&candidate);
+                        Response::Saved(result, repo.state())
                     }
                     Command::DeferCleanup => {
                         let repo = repository.as_mut().expect("Discard follows a failed save");
@@ -170,46 +163,11 @@ impl Application {
         }
         app
     }
-    /// Queue a candidate. Validation and storage run on the repository worker;
-    /// their result is acknowledged by `poll`, with failures retained for retry.
-    pub fn commit(
-        &mut self,
-        candidate: VaultSnapshot,
-        calibrate_if_needed: bool,
-    ) -> Result<(), String> {
-        self.commit_prepared(calibrate_if_needed, || candidate)
-    }
-    /// Take ownership of prepared data only after the save can be queued.
-    pub fn commit_prepared(
-        &mut self,
-        calibrate_if_needed: bool,
-        take_candidate: impl FnOnce() -> VaultSnapshot,
-    ) -> Result<(), String> {
-        self.queue(take_candidate, calibrate_if_needed, SaveMode::Commit)
-    }
-    /// Queue a locally checked edit derived from the acknowledged full vault.
-    /// Keep this origin on retry, when only the pending clock can be replaced.
-    pub fn commit_edit(
-        &mut self,
-        calibrate_if_needed: bool,
-        take_candidate: impl FnOnce() -> VaultSnapshot,
-    ) -> Result<(), String> {
-        self.queue(take_candidate, calibrate_if_needed, SaveMode::Edit)
-    }
-    /// Queue the candidate from a checked restore preview. Only the clock can change on retry.
-    pub fn restore_from_preview(
-        &mut self,
-        take_candidate: impl FnOnce() -> VaultSnapshot,
-    ) -> Result<(), String> {
-        self.queue(take_candidate, false, SaveMode::RestorePreview)
-    }
-    fn queue(
-        &mut self,
-        take_candidate: impl FnOnce() -> VaultSnapshot,
-        calibrate_if_needed: bool,
-        mode: SaveMode,
-    ) -> Result<(), String> {
-        if self.saving || self.cleaning || self.phase == Phase::Loading || self.pending.is_some() {
+    /// On `Err`, preflight rejected the save before calling `take_candidate`.
+    /// On `Ok`, the application owns the draft and keeps any send error for retry.
+    /// Only `poll` can confirm that the worker saved it.
+    pub fn commit(&mut self, take_candidate: impl FnOnce() -> VaultSnapshot) -> Result<(), String> {
+        if self.phase == Phase::Loading || self.shows_save_status() {
             return Err("前一次保存或暫存檔移除尚未完成。".into());
         }
         self.require_repository()?;
@@ -217,8 +175,9 @@ impl Application {
         if self.repository_state.read_only {
             return Err(ErrorCode::PermissionDenied.notice().to_string());
         }
-        self.pending = Some((Arc::new(take_candidate()), calibrate_if_needed, mode));
-        self.retry()
+        self.pending = Some(Arc::new(take_candidate()));
+        self.error = self.retry().err();
+        Ok(())
     }
     pub fn retry(&mut self) -> Result<(), String> {
         self.retry_pending(|_| {})
@@ -226,15 +185,12 @@ impl Application {
 
     /// Borrow the candidate retained until saving succeeds or it is discarded.
     pub fn pending_snapshot(&self) -> Option<&VaultSnapshot> {
-        self.pending
-            .as_ref()
-            .map(|(snapshot, _, _)| snapshot.as_ref())
+        self.pending.as_deref()
     }
 
     pub fn pending_time_sync(&self) -> Option<&bnauth_core::TimeSyncRecord> {
-        self.pending
-            .as_ref()
-            .and_then(|(snapshot, _, _)| snapshot.service_time_sync.battlenet.as_ref())
+        self.pending_snapshot()
+            .and_then(|snapshot| snapshot.service_time_sync.battlenet.as_ref())
     }
 
     /// Refresh the calibration in a pending save before retrying.
@@ -249,24 +205,23 @@ impl Application {
         &mut self,
         update: impl FnOnce(&mut Arc<VaultSnapshot>),
     ) -> Result<(), String> {
-        if self.saving || self.cleaning {
+        if self.save_in_progress() {
             return Err("正在保存資料或移除暫存檔，請稍候。".into());
         }
         self.require_repository()?;
         // A retained candidate can retry after the file's read-only attribute
         // changes. Let the repository check the live attribute on each attempt.
         self.require_writable()?;
-        let (snapshot, calibrate_if_needed, mode) =
-            self.pending.as_mut().ok_or("沒有需要保存的變更。")?;
+        let snapshot = self.pending.as_mut().ok_or("沒有需要保存的變更。")?;
         update(snapshot);
-        let command = Command::Save(Arc::clone(snapshot), *calibrate_if_needed, *mode);
+        let command = Command::Save(Arc::clone(snapshot));
         self.send(command)?;
         self.error = None;
         self.saving = true;
         Ok(())
     }
     pub fn retry_cleanup(&mut self) -> Result<(), String> {
-        if self.saving || self.cleaning {
+        if self.save_in_progress() {
             return Err("正在保存資料或移除暫存檔，請稍候。".into());
         }
         self.require_repository()?;
@@ -284,15 +239,16 @@ impl Application {
         self.pending.is_some()
     }
 
+    pub fn save_in_progress(&self) -> bool {
+        self.saving || self.cleaning
+    }
+
     pub fn shows_save_status(&self) -> bool {
-        self.saving
-            || self.cleaning
-            || self.has_pending()
-            || (self.warning.is_some() && !self.repository_state.blocked)
+        self.save_in_progress() || self.has_pending()
     }
 
     pub fn discard(&mut self) {
-        if self.saving || self.cleaning {
+        if self.save_in_progress() {
             return;
         }
         let pending = self.pending.take();
@@ -308,7 +264,7 @@ impl Application {
         }
     }
     pub fn reload(&mut self) -> Result<(), String> {
-        if self.saving || self.cleaning || self.has_pending() {
+        if self.shows_save_status() {
             return Err("請先處理尚未保存的變更或尚未完成的暫存檔移除，再重新載入。".into());
         }
         if self.phase == Phase::Loading {
@@ -360,11 +316,12 @@ impl Application {
                     } else {
                         Phase::Missing
                     };
+                    let (snapshot, index) = snapshot.unzip();
                     self.current = snapshot.map(Arc::new);
                     self.error = None;
                     self.warning = None;
                     self.repository_state = state;
-                    events.push(Event::Loaded);
+                    events.push(Event::Loaded(index));
                 }
                 Response::Opened(Err(error)) => {
                     self.phase = Phase::Error;
@@ -373,7 +330,7 @@ impl Application {
                     // Only a successful open replaces that state with a fresh repository.
                     events.push(Event::Failed);
                 }
-                Response::Saved(Ok(result), calibrate_if_needed, state) => {
+                Response::Saved(Ok(result), state) => {
                     self.current = Some(Arc::new(result.snapshot));
                     self.warning = result.warning;
                     self.pending = None;
@@ -381,11 +338,9 @@ impl Application {
                     self.error = None;
                     self.phase = Phase::Ready;
                     self.repository_state = state;
-                    events.push(Event::Committed {
-                        calibrate_if_needed,
-                    });
+                    events.push(Event::Committed);
                 }
-                Response::Saved(Err(error), _, state) => {
+                Response::Saved(Err(error), state) => {
                     self.saving = false;
                     self.error = Some(error);
                     self.repository_state = state;
@@ -424,27 +379,20 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     #[derive(Default)]
-    struct Behavior {
+    pub(super) struct Behavior {
         fail_open: bool,
-        fail_commit: bool,
-        fail_cleanup: bool,
-        leave_cleanup_on_failed_commit: bool,
-        block_on_failed_commit: bool,
-        cleanup_required: bool,
-        blocked: bool,
-        commits: usize,
+        pub(super) fail_commit: Option<RepositoryState>,
+        state: RepositoryState,
+        pub(super) commits: Vec<VaultSnapshot>,
         cleanups: usize,
     }
-    struct MemoryRepo {
-        behavior: Arc<Mutex<Behavior>>,
-    }
+    struct MemoryRepo(Arc<Mutex<Behavior>>);
     impl Repository for MemoryRepo {
         fn commit(&mut self, candidate: &VaultSnapshot) -> Result<CommitOutcome, String> {
-            let mut behavior = self.behavior.lock().unwrap();
-            behavior.commits += 1;
-            if behavior.fail_commit {
-                behavior.cleanup_required |= behavior.leave_cleanup_on_failed_commit;
-                behavior.blocked |= behavior.block_on_failed_commit;
+            let mut behavior = self.0.lock().unwrap();
+            behavior.commits.push(candidate.clone());
+            if let Some(state) = behavior.fail_commit {
+                behavior.state = state;
                 return Err("injected disk failure".into());
             }
             let mut snapshot = candidate.clone();
@@ -455,42 +403,48 @@ mod tests {
             })
         }
         fn retry_cleanup(&mut self) -> Result<(), String> {
-            let mut behavior = self.behavior.lock().unwrap();
+            let mut behavior = self.0.lock().unwrap();
             behavior.cleanups += 1;
-            if behavior.fail_cleanup {
-                return Err("injected cleanup failure".into());
-            }
-            behavior.cleanup_required = false;
+            behavior.state.cleanup_required = false;
             Ok(())
         }
         fn defer_cleanup(&mut self) {
-            self.behavior.lock().unwrap().cleanup_required = false;
+            self.0.lock().unwrap().state.cleanup_required = false;
         }
         fn state(&self) -> RepositoryState {
-            let behavior = self.behavior.lock().unwrap();
-            RepositoryState {
-                cleanup_required: behavior.cleanup_required,
-                blocked: behavior.blocked,
-                read_only: false,
-            }
+            self.0.lock().unwrap().state
         }
     }
-    fn start_memory(original: &VaultSnapshot, behavior: &Arc<Mutex<Behavior>>) -> Application {
-        let behavior = behavior.clone();
+    pub(super) fn start_memory(
+        original: &VaultSnapshot,
+        failure: RepositoryState,
+    ) -> (Application, Arc<Mutex<Behavior>>) {
+        let behavior = Arc::new(Mutex::new(Behavior {
+            fail_commit: Some(failure),
+            ..Behavior::default()
+        }));
+        let shared = behavior.clone();
         let opened = original.clone();
-        Application::start(Box::new(move || {
-            if behavior.lock().unwrap().fail_open {
+        let mut app = Application::start(Box::new(move || {
+            if shared.lock().unwrap().fail_open {
                 return Err("injected open failure".into());
             }
-            Ok((
-                Box::new(MemoryRepo {
-                    behavior: behavior.clone(),
-                }),
-                Some(opened.clone()),
-            ))
-        }))
+            Ok((Box::new(MemoryRepo(shared.clone())), Some(opened.clone())))
+        }));
+        drain(&mut app);
+        (app, behavior)
     }
-    fn drain(app: &mut Application) -> Vec<Event> {
+    pub(super) fn add_group(original: &VaultSnapshot, name: &str) -> VaultSnapshot {
+        let mut candidate = original.clone();
+        candidate.groups.push(bnauth_core::Group {
+            id: bnauth_core::Uuid::new_v4(),
+            name: name.into(),
+            sort_order: original.groups.len() as u32,
+            is_ungrouped: false,
+        });
+        candidate
+    }
+    pub(super) fn drain(app: &mut Application) -> Vec<Event> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut events = Vec::new();
         loop {
@@ -508,66 +462,65 @@ mod tests {
         drain(&mut app);
         assert_eq!(app.phase, Phase::Error);
         assert!(app.current.is_none());
-        assert!(app.commit(VaultSnapshot::new_empty(), false).is_err());
+        assert!(app.commit(VaultSnapshot::new_empty).is_err());
         assert!(app.retry_cleanup().is_err());
     }
     #[test]
-    fn cleanup_after_failed_save_keeps_candidate_until_explicit_save_retry() {
+    fn cleanup_after_failed_import_keeps_candidate_until_save_resumes() {
         let original = VaultSnapshot::new_empty();
-        let behavior = Arc::new(Mutex::new(Behavior {
-            fail_commit: true,
-            leave_cleanup_on_failed_commit: true,
-            ..Behavior::default()
-        }));
-        let mut app = start_memory(&original, &behavior);
-        drain(&mut app);
-        let mut candidate = original.clone();
-        candidate.groups.push(bnauth_core::Group {
-            id: bnauth_core::Uuid::new_v4(),
-            name: "Test group".into(),
-            sort_order: 1,
-            is_ungrouped: false,
-        });
-        app.commit(candidate.clone(), true).unwrap();
-        drain(&mut app);
+        let (mut app, behavior) = start_memory(
+            &original,
+            RepositoryState {
+                cleanup_required: true,
+                ..RepositoryState::default()
+            },
+        );
+        let mut candidate = bnauth_core::prepare_import(
+            &original,
+            "測試驗證器",
+            "",
+            original.groups[0].id,
+            bnauth_core::parse_manual("3132333435363738393031323334353637383930", "", "").unwrap(),
+        )
+        .unwrap()
+        .candidate(&original)
+        .unwrap();
+        app.commit(|| candidate.clone()).unwrap();
+        assert_eq!(drain(&mut app), [Event::Failed]);
         assert!(app.repository_state.cleanup_required);
         app.retry_cleanup().unwrap();
         app.discard();
         assert!(app.has_pending());
         assert!(app.retry().is_err());
-        assert!(app.commit(original.clone(), false).is_err());
+        let mut draft = Some(add_group(&original, "另一組"));
+        assert!(app.commit(|| draft.take().unwrap()).is_err());
+        assert!(draft.is_some());
         assert_eq!(drain(&mut app), [Event::Cleaned]);
         assert!(!app.repository_state.cleanup_required);
         assert_eq!(app.current.as_deref(), Some(&original));
         assert!(app.has_pending());
-        assert_eq!(app.pending.as_ref().unwrap().0.as_ref(), &candidate);
-        assert_eq!(behavior.lock().unwrap().commits, 1);
+        assert_eq!(app.pending_snapshot(), Some(&candidate));
+        assert_eq!(behavior.lock().unwrap().commits.len(), 1);
         assert_eq!(behavior.lock().unwrap().cleanups, 1);
-        behavior.lock().unwrap().fail_commit = false;
+        behavior.lock().unwrap().fail_commit = None;
         app.retry().unwrap();
-        assert_eq!(
-            drain(&mut app),
-            [Event::Committed {
-                calibrate_if_needed: true
-            }]
-        );
+        assert_eq!(drain(&mut app), [Event::Committed]);
         candidate.revision += 1;
         assert_eq!(app.current.as_deref(), Some(&candidate));
         assert!(!app.has_pending());
-        assert_eq!(behavior.lock().unwrap().commits, 2);
+        assert_eq!(behavior.lock().unwrap().commits.len(), 2);
     }
     #[test]
     fn discard_defers_failed_commit_cleanup_and_allows_another_save() {
         let original = VaultSnapshot::new_empty();
-        let behavior = Arc::new(Mutex::new(Behavior {
-            fail_commit: true,
-            leave_cleanup_on_failed_commit: true,
-            fail_cleanup: true,
-            ..Behavior::default()
-        }));
-        let mut app = start_memory(&original, &behavior);
-        drain(&mut app);
-        app.commit(original.clone(), false).unwrap();
+        let (mut app, behavior) = start_memory(
+            &original,
+            RepositoryState {
+                cleanup_required: true,
+                ..RepositoryState::default()
+            },
+        );
+        app.commit(|| add_group(&original, "放棄的分組")).unwrap();
         assert_eq!(drain(&mut app), [Event::Failed]);
         assert!(app.repository_state.cleanup_required);
         app.discard();
@@ -575,32 +528,30 @@ mod tests {
         assert!(!app.repository_state.needs_attention());
         assert!(app.error.is_none() && app.warning.is_none());
         assert_eq!(app.current.as_deref(), Some(&original));
-        assert_eq!(behavior.lock().unwrap().commits, 1);
+        assert_eq!(behavior.lock().unwrap().commits.len(), 1);
 
-        behavior.lock().unwrap().fail_commit = false;
-        app.commit(original.clone(), false).unwrap();
-        assert_eq!(
-            drain(&mut app),
-            [Event::Committed {
-                calibrate_if_needed: false
-            }]
-        );
+        behavior.lock().unwrap().fail_commit = None;
+        let mut saved = add_group(&original, "重新新增的分組");
+        app.commit(|| saved.clone()).unwrap();
+        assert_eq!(drain(&mut app), [Event::Committed]);
+        saved.revision += 1;
+        assert_eq!(app.current.as_deref(), Some(&saved));
         let behavior = behavior.lock().unwrap();
-        assert!(!behavior.cleanup_required);
-        assert_eq!(behavior.commits, 2);
+        assert!(!behavior.state.cleanup_required);
+        assert_eq!(behavior.commits.len(), 2);
         assert_eq!(behavior.cleanups, 0);
     }
     #[test]
     fn blocked_failure_survives_discard_and_failed_reload_until_successful_reload() {
         let original = VaultSnapshot::new_empty();
-        let behavior = Arc::new(Mutex::new(Behavior {
-            fail_commit: true,
-            block_on_failed_commit: true,
-            ..Behavior::default()
-        }));
-        let mut app = start_memory(&original, &behavior);
-        drain(&mut app);
-        app.commit(original.clone(), false).unwrap();
+        let (mut app, behavior) = start_memory(
+            &original,
+            RepositoryState {
+                blocked: true,
+                ..RepositoryState::default()
+            },
+        );
+        app.commit(|| add_group(&original, "未確認的分組")).unwrap();
         assert_eq!(drain(&mut app), [Event::Failed]);
         app.discard();
         assert!(!app.has_pending());
@@ -608,7 +559,7 @@ mod tests {
         assert!(app.repository_state.blocked);
         assert!(!app.repository_state.cleanup_required);
         assert!(app.retry_cleanup().is_err());
-        assert!(app.commit(original.clone(), false).is_err());
+        assert!(app.commit(|| add_group(&original, "另一組")).is_err());
         behavior.lock().unwrap().fail_open = true;
         app.reload().unwrap();
         assert_eq!(drain(&mut app), [Event::Failed]);
@@ -624,16 +575,19 @@ mod tests {
             let mut behavior = behavior.lock().unwrap();
             // Simulate a new repository opened after the external state was repaired.
             behavior.fail_open = false;
-            behavior.blocked = false;
-            behavior.fail_commit = false;
+            behavior.state.blocked = false;
+            behavior.fail_commit = None;
         }
         app.reload().unwrap();
-        assert_eq!(drain(&mut app), [Event::Loaded]);
+        assert!(matches!(
+            drain(&mut app).as_slice(),
+            [Event::Loaded(Some(_))]
+        ));
         assert_eq!(app.phase, Phase::Ready);
         assert!(!app.repository_state.needs_attention());
         assert!(app.error.is_none());
         assert_eq!(app.current.as_deref(), Some(&original));
-        assert_eq!(behavior.lock().unwrap().commits, 1);
+        assert_eq!(behavior.lock().unwrap().commits.len(), 1);
         assert_eq!(behavior.lock().unwrap().cleanups, 0);
     }
 }

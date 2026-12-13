@@ -8,8 +8,14 @@ mod battle_net;
 pub mod create_bind;
 pub mod email_recovery;
 pub mod export_file;
+#[cfg(windows)]
+mod file_access;
 pub mod time_sync;
 pub mod winauth2;
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 use bnauth_core::ErrorCode;
 

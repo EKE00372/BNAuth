@@ -1,47 +1,23 @@
+pub mod common;
 use bnauth_adapters::{
     export_file::{self, Format},
     winauth2,
 };
-use bnauth_core::{VaultSnapshot, parse_manual, prepare_import};
-use std::{fs, path::PathBuf};
-
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("BNAuth-xml-export-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        // Remove only the flat directory created by this test.
-        if let Ok(entries) = fs::read_dir(&self.0) {
-            for entry in entries.flatten() {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-        let _ = fs::remove_dir(&self.0);
-    }
-}
+use bnauth_core::VaultSnapshot;
+use common::{Directory, sample};
+use std::fs;
 
 #[test]
 fn exports_unicode_file_replaces_existing_xml_and_never_overwrites_native_data() {
-    let dir = Fixture::new();
+    let dir = Directory::new();
     let vault = VaultSnapshot::new_empty();
-    let vault = prepare_import(
+    let vault = sample(
         &vault,
+        0,
         "測試 & 測試",
         "完整備註",
-        vault.groups[0].id,
-        parse_manual(
-            "3132333435363738393031323334353637383930",
-            "US-1234-5678-9012",
-            "AB12CD34EF",
-        )
-        .unwrap(),
+        ("US-1234-5678-9012", "AB12CD34EF"),
     )
-    .unwrap()
     .candidate(&vault)
     .unwrap();
     let original = vault.clone();
@@ -64,7 +40,7 @@ fn exports_unicode_file_replaces_existing_xml_and_never_overwrites_native_data()
 #[test]
 fn locked_destination_fails_without_damaging_it_or_leaving_plaintext_temporary_files() {
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
-    let dir = Fixture::new();
+    let dir = Directory::new();
     let path = dir.0.join("locked.xml");
     fs::write(&path, b"previous export").unwrap();
     let locked = OpenOptions::new()

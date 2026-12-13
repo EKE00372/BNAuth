@@ -4,7 +4,7 @@ pub mod clock;
 mod full_restore;
 mod group_import;
 mod manual;
-mod native_input;
+
 mod operation_error;
 mod recovery;
 mod secret;
@@ -14,12 +14,12 @@ pub use full_restore::{
     prepare_full_restore_from_validated,
 };
 pub use group_import::{
-    GroupImportPreview, check_group_import_capacity, prepare_group_import,
-    prepare_group_import_from_validated,
+    GroupImportPreview, prepare_group_import, prepare_group_import_from_validated,
 };
 pub use manual::{
-    ImportGroup, ManualMaterial, SubmittedSerial, display_serial, format_serial_input,
+    ManualMaterial, PACKED_KEY_LEN, SubmittedSerial, display_serial, format_serial_input,
     normalize_serial, parse_manual, prepare_import, submit_restore_input, submit_serial_input,
+    validate_restore,
 };
 pub use operation_error::{ErrorCode, OperationError};
 pub use recovery::{
@@ -28,22 +28,21 @@ pub use recovery::{
 };
 pub use secret::{Secret, totp};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 pub use uuid::Uuid;
 
-pub const MAX_GROUPS: usize = 20;
 pub const DEFAULT_GROUP_NAME: &str = "預設";
-const LEGACY_DEFAULT_GROUP_NAME: &str = "未分組";
+
 pub const READ_ONLY_UPDATE_NOTICE: &str = "設定檔處於唯讀狀態，僅能查看和匯出。";
 pub const WRITE_FAILED_NOTICE: &str = ErrorCode::WriteFailed.description();
-pub const MAX_ENTRIES: usize = 1_000;
-pub const MAX_GROUP_ENTRIES: usize = 100;
-pub const MAX_NAME_BYTES: usize = 1_024;
-pub const MAX_GROUP_NAME_BYTES: usize = 256;
-pub const MAX_DESCRIPTION_BYTES: usize = 16 * 1_024;
+
+pub const MAX_ENTRY_CHARS: usize = 256;
+pub const MAX_ALIAS_CHARS: usize = 256;
+pub const MISSING_ENTRY_NAME: &str = "請輸入名稱。";
+pub const GROUP_NAME_UNITS: usize = 24;
 pub const TIME_SOURCE: &str = "https://authenticator-rest-api.bnet-identity.blizzard.net/v1/time";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,26 +79,11 @@ impl ServiceTimeSync {
     }
 }
 
-// Earlier v1 files carry these extra keys. Consume their values without allocating
-// a history or allowing unknown fields elsewhere in the file.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct LegacyField;
-
-impl<'de> Deserialize<'de> for LegacyField {
-    fn deserialize<D: serde::Deserializer<'de>>(value: D) -> Result<Self, D::Error> {
-        serde::de::IgnoredAny::deserialize(value)?;
-        Ok(Self)
-    }
-}
-
-pub type Group = GroupFields<String>;
-
-/// The same native row can own text when loaded or borrow it for save verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GroupFields<Text> {
+pub struct Group {
     pub id: Uuid,
-    pub name: Text,
+    pub name: String,
     pub sort_order: u32,
     pub is_ungrouped: bool,
 }
@@ -129,162 +113,91 @@ impl<T: Clone> DerefMut for Shared<T> {
     }
 }
 
-impl<T: Clone> Shared<Vec<T>> {
-    /// When a saved table is shared with a draft, copy into its final capacity.
-    pub fn append_items(&mut self, items: impl ExactSizeIterator<Item = T>) {
-        if let Some(table) = Arc::get_mut(&mut self.0) {
-            table.extend(items);
-        } else {
-            let mut table = Vec::with_capacity(self.len() + items.len());
-            table.extend_from_slice(self);
-            table.extend(items);
-            *self = table.into();
-        }
-    }
-}
-
 pub type Authenticator = Shared<AuthenticatorRecord>;
-pub type AuthenticatorRecord = AuthenticatorFields<String>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AuthenticatorFields<Text> {
+pub struct AuthenticatorRecord {
     pub id: Uuid,
-    pub group_id: Uuid,
-    pub sort_order: u32,
-    pub name: Text,
-    pub description: Text,
+    pub name: String,
+    pub alias: String,
+    pub description: String,
     pub secret: Secret,
-    pub serial: Option<Text>,
-    pub restore_code: Option<Text>,
+    pub serial: Option<String>,
+    pub restore_code: Option<String>,
     pub digits: u8,
-    pub algorithm: Text,
+    pub algorithm: String,
     pub period_secs: u32,
-    #[serde(
-        default,
-        skip_serializing,
-        deserialize_with = "native_input::row_legacy"
-    )]
-    created_at_ms: LegacyField,
-    #[serde(
-        default,
-        skip_serializing,
-        deserialize_with = "native_input::row_legacy"
-    )]
-    updated_at_ms: LegacyField,
-    #[serde(
-        default,
-        skip_serializing,
-        deserialize_with = "native_input::row_legacy"
-    )]
-    source: LegacyField,
-    #[serde(
-        default,
-        skip_serializing,
-        deserialize_with = "native_input::row_legacy"
-    )]
-    restore_code_source: LegacyField,
-    #[serde(default, skip_serializing)]
-    recovery_history: LegacyField,
-    #[serde(default, skip_serializing)]
-    legacy_metadata: LegacyField,
 }
 
 impl AuthenticatorRecord {
-    /// The editor owns both text fields. Move them into the pending record.
-    pub fn with_text(&self, name: String, description: String) -> Authenticator {
+    pub fn with_text(&self, name: String, description: String, alias: String) -> Authenticator {
         Self {
             id: self.id,
-            group_id: self.group_id,
-            sort_order: self.sort_order,
             name,
             description,
+            alias,
             secret: self.secret.clone(),
             serial: self.serial.clone(),
             restore_code: self.restore_code.clone(),
             digits: self.digits,
             algorithm: self.algorithm.clone(),
             period_secs: self.period_secs,
-            created_at_ms: LegacyField,
-            updated_at_ms: LegacyField,
-            source: LegacyField,
-            restore_code_source: LegacyField,
-            recovery_history: LegacyField,
-            legacy_metadata: LegacyField,
         }
         .into()
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMembership {
+    pub group_id: Uuid,
+    pub authenticator_id: Uuid,
+    pub sort_order: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaultSnapshot {
     pub schema_version: u32,
     pub scope: String,
     pub vault_id: Uuid,
     pub revision: u64,
-    #[serde(deserialize_with = "native_input::rows")]
     pub groups: Shared<Vec<Group>>,
-    #[serde(deserialize_with = "native_input::rows")]
     pub authenticators: Shared<Vec<Authenticator>>,
+    pub group_memberships: Shared<Vec<GroupMembership>>,
     pub service_time_sync: ServiceTimeSync,
-    #[serde(default, deserialize_with = "native_input::vault_legacy")]
-    created_at_ms: LegacyField,
-    #[serde(default, deserialize_with = "native_input::vault_legacy")]
-    updated_at_ms: LegacyField,
-    #[serde(default)]
-    provenance: LegacyField,
 }
 
-/// The fields written to a native file. A save can advance the revision and a
-/// backup can select the live clock while both borrow the original records.
-#[derive(Serialize, PartialEq, Eq)]
-pub struct VaultFile<'a> {
-    schema_version: u32,
-    scope: &'a str,
-    vault_id: Uuid,
-    pub revision: u64,
-    groups: &'a [Group],
-    authenticators: &'a [Authenticator],
-    pub service_time_sync: &'a ServiceTimeSync,
-}
-
-impl Serialize for VaultSnapshot {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.file_view().serialize(serializer)
-    }
-}
-
-/// Keep the index built while validating an external file for its import preview.
+/// Keep the validated tables and their indexes together until the reader takes ownership.
 #[derive(Debug)]
 pub struct ValidatedBackup {
     snapshot: VaultSnapshot,
-    index: VaultIndex,
+    index: Box<VaultIndex>,
 }
 
-#[derive(Debug)]
-struct VaultIndex {
-    ids: HashSet<Uuid>,
-    group_orders: HashMap<Uuid, Vec<u32>>,
+/// Slots refer to the source tables, irrespective of each group's display order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VaultIndex {
+    pub record_slots: HashMap<Uuid, usize>,
+    pub by_secret: HashMap<Secret, usize>,
+    pub by_alias: HashMap<String, usize>,
+    pub group_names: HashMap<String, u64>,
+    pub group_members: HashMap<Uuid, Vec<usize>>,
+}
+
+impl VaultIndex {
+    fn contains_id(&self, id: &Uuid) -> bool {
+        self.record_slots.contains_key(id) || self.group_members.contains_key(id)
+    }
 }
 
 impl ValidatedBackup {
-    pub fn new(mut snapshot: VaultSnapshot, group: bool) -> Result<Self, String> {
-        let actual_group = match snapshot.scope.as_str() {
-            "full" => false,
-            "group" => true,
-            _ => return Err(ErrorCode::CorruptFile.notice().to_string()),
-        };
-        let legacy_name = snapshot.groups.first().is_some_and(|group| {
-            group.is_ungrouped && group.name == LEGACY_DEFAULT_GROUP_NAME
-        });
-        let default_name = if legacy_name {
-            LEGACY_DEFAULT_GROUP_NAME
-        } else {
-            DEFAULT_GROUP_NAME
-        };
+    pub fn new(snapshot: VaultSnapshot, group: bool) -> Result<Self, String> {
+        // Malformed files take precedence over a type mismatch.
+        let actual_group = snapshot.scope == "group";
         let index = snapshot
-            .checked_index_with_default_name(actual_group, default_name)
+            .checked_index(actual_group)
             .map_err(|_| ErrorCode::CorruptFile.notice().to_string())?;
         if actual_group != group {
             let code = if actual_group {
@@ -294,20 +207,10 @@ impl ValidatedBackup {
             };
             return Err(code.notice().to_string());
         }
-        if legacy_name {
-            if let Some(conflict) = snapshot
-                .groups
-                .iter()
-                .position(|group| group.name == DEFAULT_GROUP_NAME)
-            {
-                snapshot.groups[conflict].name = group_import::available_group_name(
-                    &snapshot.groups,
-                    DEFAULT_GROUP_NAME.to_owned(),
-                );
-            }
-            snapshot.groups[0].name = DEFAULT_GROUP_NAME.to_owned();
-        }
-        Ok(Self { snapshot, index })
+        Ok(Self {
+            snapshot,
+            index: Box::new(index),
+        })
     }
 
     pub fn snapshot(&self) -> &VaultSnapshot {
@@ -317,24 +220,20 @@ impl ValidatedBackup {
     pub fn into_snapshot(self) -> VaultSnapshot {
         self.snapshot
     }
+
+    /// Only a complete vault can be opened or restored with its validated index.
+    pub fn into_full_parts(self) -> Result<(VaultSnapshot, Box<VaultIndex>), String> {
+        if self.snapshot.scope != "full" {
+            return Err(ErrorCode::GroupBackupSelected.notice().to_string());
+        }
+        Ok((self.snapshot, self.index))
+    }
 }
 
 impl VaultSnapshot {
-    pub fn file_view(&self) -> VaultFile<'_> {
-        VaultFile {
-            schema_version: self.schema_version,
-            scope: &self.scope,
-            vault_id: self.vault_id,
-            revision: self.revision,
-            groups: &self.groups,
-            authenticators: &self.authenticators,
-            service_time_sync: &self.service_time_sync,
-        }
-    }
-
     pub fn new_empty() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             scope: "full".into(),
             vault_id: Uuid::new_v4(),
             revision: 0,
@@ -346,48 +245,35 @@ impl VaultSnapshot {
             }]
             .into(),
             authenticators: Shared::default(),
+            group_memberships: Shared::default(),
             service_time_sync: ServiceTimeSync::default(),
-            created_at_ms: LegacyField,
-            updated_at_ms: LegacyField,
-            provenance: LegacyField,
         }
     }
 
-    /// Retain the header and shared clock when rebuilding the editable rows.
+    /// Append one record and its initial membership in the same order as the draft.
+    pub fn append_authenticator(&mut self, record: Authenticator, group_id: Uuid, sort_order: u32) {
+        self.group_memberships.push(GroupMembership {
+            group_id,
+            authenticator_id: record.id,
+            sort_order,
+        });
+        self.authenticators.push(record);
+    }
+
+    /// Retain the header and shared clock without carrying over any rows.
     pub fn metadata_only(&self) -> Self {
-        self.with_contents(
-            Shared::default(),
-            Shared::default(),
-            self.service_time_sync.clone(),
-        )
-    }
-
-    /// Prepare a clock-only save while retaining both tables from the acknowledged vault.
-    pub fn with_battlenet_clock(&self, record: Option<TimeSyncRecord>) -> Self {
-        self.with_contents(
-            self.groups.clone(),
-            self.authenticators.clone(),
-            ServiceTimeSync { battlenet: record },
-        )
-    }
-
-    fn with_contents(
-        &self,
-        groups: Shared<Vec<Group>>,
-        authenticators: Shared<Vec<Authenticator>>,
-        service_time_sync: ServiceTimeSync,
-    ) -> Self {
         Self {
-            schema_version: self.schema_version,
-            scope: self.scope.clone(),
-            vault_id: self.vault_id,
-            revision: self.revision,
-            groups,
-            authenticators,
-            service_time_sync,
-            created_at_ms: LegacyField,
-            updated_at_ms: LegacyField,
-            provenance: LegacyField,
+            groups: Shared::default(),
+            authenticators: Shared::default(),
+            group_memberships: Shared::default(),
+            ..self.clone()
+        }
+    }
+
+    pub fn with_battlenet_clock(&self, record: Option<TimeSyncRecord>) -> Self {
+        Self {
+            service_time_sync: ServiceTimeSync { battlenet: record },
+            ..self.clone()
         }
     }
 
@@ -400,21 +286,11 @@ impl VaultSnapshot {
 
     /// Validate a full working snapshot before any persistence or display.
     pub fn validate(&self) -> Result<(), String> {
-        self.checked_index(false).map(drop)
+        self.validated_index().map(drop)
     }
 
-    /// Validate metadata after a checked edit to an existing full vault.
-    /// The repository independently matches its ID and revision to the primary.
-    pub fn validate_edit_metadata(&self) -> Result<(), String> {
-        self.validate_full_header()?;
-        self.service_time_sync.validate()
-    }
-
-    fn validate_full_header(&self) -> Result<(), String> {
-        if self.schema_version != 1 || self.scope != "full" {
-            return Err(ErrorCode::CorruptFile.notice().to_string());
-        }
-        Ok(())
+    pub fn validated_index(&self) -> Result<VaultIndex, String> {
+        self.checked_index(false)
     }
 
     /// A group export is deliberately separate from a complete working file.
@@ -423,104 +299,55 @@ impl VaultSnapshot {
         self.checked_index(true).map(drop)
     }
 
-    fn checked_index(&self, group: bool) -> Result<VaultIndex, String> {
-        self.checked_index_with_default_name(group, DEFAULT_GROUP_NAME)
-    }
-
-    fn checked_index_with_default_name(
-        &self,
-        group: bool,
-        default_name: &str,
-    ) -> Result<VaultIndex, String> {
-        if group {
-            self.validate_group_export_header()?;
-        } else {
-            self.validate_full_header()?;
-        }
-        self.validate_contents(!group, default_name)
-    }
-
-    fn validate_group_export_header(&self) -> Result<(), String> {
-        if self.schema_version != 1 || self.scope != "group" || self.groups.len() != 1 {
-            return Err(ErrorCode::CorruptFile.notice().to_string());
-        }
-        Ok(())
-    }
-
     /// Extract every record in the selected group from a committed full vault.
     /// Source identity, metadata and per-record fields are retained unchanged.
     pub fn export_group(&self, group_id: Uuid) -> Result<Self, String> {
-        self.validate()?;
-        self.export_group_from_validated(group_id)
-    }
-
-    /// Check the new group header. The full vault already validated the records.
-    pub fn export_group_from_validated(&self, group_id: Uuid) -> Result<Self, String> {
-        let group = self
+        let index = self.validated_index()?;
+        let mut group = self
             .groups
             .iter()
-            .find(|group| group.id == group_id)
+            .find(|g| g.id == group_id)
             .ok_or("找不到要匯出的分組。")?
             .clone();
-        let mut authenticators: Vec<_> = self
-            .authenticators
-            .iter()
-            .filter(|record| record.group_id == group_id)
-            .cloned()
-            .collect();
-        authenticators.sort_by_key(|record| record.sort_order);
-        self.export_ordered_group(group, authenticators)
-    }
-
-    /// The UI already indexes the committed file slots in group display order.
-    pub fn export_ordered_group(
-        &self,
-        mut group: Group,
-        authenticators: Vec<Authenticator>,
-    ) -> Result<Self, String> {
         group.sort_order = 0;
-        let exported = Self {
-            schema_version: self.schema_version,
-            scope: "group".into(),
-            vault_id: self.vault_id,
-            revision: self.revision,
-            groups: vec![group].into(),
-            authenticators: authenticators.into(),
-            service_time_sync: self.service_time_sync.clone(),
-            created_at_ms: LegacyField,
-            updated_at_ms: LegacyField,
-            provenance: LegacyField,
-        };
-        exported.validate_group_export_header()?;
-        Ok(exported)
+        let mut export = self.metadata_only();
+        export.scope = "group".into();
+        export.groups.push(group);
+        for (order, &slot) in index.group_members[&group_id].iter().enumerate() {
+            export.append_authenticator(self.authenticators[slot].clone(), group_id, order as u32);
+        }
+        Ok(export)
     }
 
-    fn validate_contents(
-        &self,
-        require_ungrouped: bool,
-        default_name: &str,
-    ) -> Result<VaultIndex, String> {
+    fn checked_index(&self, group_export: bool) -> Result<VaultIndex, String> {
+        let scope = if group_export { "group" } else { "full" };
+        if self.schema_version != 2
+            || self.scope != scope
+            || (group_export && self.groups.len() != 1)
+        {
+            return Err(ErrorCode::CorruptFile.notice().to_string());
+        }
         if self.vault_id.is_nil() {
             return Err("資料檔缺少有效識別碼。".into());
         }
-        if self.groups.is_empty() || self.groups.len() > MAX_GROUPS {
-            return Err("資料檔必須包含 1～20 個分組。".into());
+        if self.groups.is_empty() {
+            return Err("資料檔必須包含分組。".into());
         }
-        if self.authenticators.len() > MAX_ENTRIES {
-            return Err("驗證器數量超過 1000 筆上限。".into());
-        }
-        let mut all_ids = HashSet::new();
-        all_ids.insert(self.vault_id);
-        let mut names = HashSet::new();
-        let mut group_orders = HashMap::with_capacity(self.groups.len());
+        let mut group_names = HashMap::with_capacity(self.groups.len());
+        let mut group_members = HashMap::with_capacity(self.groups.len());
         let mut system_count = 0;
         for (index, group) in self.groups.iter().enumerate() {
-            if group.id.is_nil() || !all_ids.insert(group.id) {
+            if group.id.is_nil()
+                || group.id == self.vault_id
+                || group_members.insert(group.id, Vec::new()).is_some()
+            {
                 return Err("分組識別碼為空或重複。".into());
             }
-            group_orders.insert(group.id, Vec::new());
-            valid_name(&group.name, MAX_GROUP_NAME_BYTES, "分組名稱")?;
-            if !names.insert(group.name.to_lowercase()) {
+            validate_group_name(&group.name)?;
+            if group_names
+                .insert(group.name.to_lowercase(), index as u64)
+                .is_some()
+            {
                 return Err("分組名稱重複。".into());
             }
             if group.sort_order != index as u32 {
@@ -528,24 +355,36 @@ impl VaultSnapshot {
             }
             if group.is_ungrouped {
                 system_count += 1;
-                if index != 0 || group.name != default_name {
-                    return Err(format!("「{default_name}」必須固定為第一個分組。"));
+                if index != 0 || group.name != DEFAULT_GROUP_NAME {
+                    return Err(format!("「{DEFAULT_GROUP_NAME}」必須固定為第一個分組。"));
                 }
             }
         }
-        if require_ungrouped && system_count != 1 {
-            return Err(format!("資料檔必須包含一個「{default_name}」，不能缺少或重複。"));
+        if !group_export && system_count != 1 {
+            return Err(format!(
+                "資料檔必須包含一個「{DEFAULT_GROUP_NAME}」，不能缺少或重複。"
+            ));
         }
-        for entry in self.authenticators.iter() {
-            if entry.id.is_nil() || !all_ids.insert(entry.id) {
+        let mut record_slots = HashMap::with_capacity(self.authenticators.len());
+        let mut by_secret = HashMap::with_capacity(self.authenticators.len());
+        let mut by_alias = HashMap::new();
+        for (slot, entry) in self.authenticators.iter().enumerate() {
+            if entry.id.is_nil()
+                || entry.id == self.vault_id
+                || group_members.contains_key(&entry.id)
+                || record_slots.insert(entry.id, slot).is_some()
+            {
                 return Err("驗證器識別碼為空或重複。".into());
             }
-            let Some(orders) = group_orders.get_mut(&entry.group_id) else {
-                return Err("驗證器所屬分組不存在。".into());
-            };
-            orders.push(entry.sort_order);
-            valid_name(&entry.name, MAX_NAME_BYTES, "驗證器名稱")?;
-            bounded(&entry.description, MAX_DESCRIPTION_BYTES, "備註")?;
+            if by_secret.insert(entry.secret.clone(), slot).is_some() {
+                return Err("驗證器密鑰重複。".into());
+            }
+            validate_alias(&entry.alias)?;
+            if !entry.alias.is_empty() && by_alias.insert(entry.alias.clone(), slot).is_some() {
+                return Err("驗證器別名重複。".into());
+            }
+            validate_entry_name(&entry.name)?;
+            validate_description(&entry.description)?;
             if entry.digits != 8 || entry.algorithm != "SHA1" || entry.period_secs != 30 {
                 return Err(
                     "戰網驗證器的驗證碼設定必須為 8 位數、SHA1 計算方式，並每 30 秒更新一次。"
@@ -561,25 +400,85 @@ impl VaultSnapshot {
                 manual::validate_restore(code)?;
             }
         }
-        for values in group_orders.values() {
-            if values.len() > MAX_GROUP_ENTRIES {
-                return Err("每個分組最多 100 筆驗證器。".into());
-            }
-            let mut seen = [false; MAX_GROUP_ENTRIES];
-            for &order in values {
-                let position = order as usize;
-                if position >= values.len() || seen[position] {
-                    return Err("分組內的驗證器排序編號必須從 0 開始，且不能重複或跳號。".into());
+        // Size each group by its actual link count, never by an untrusted sort_order.
+        for link in self.group_memberships.iter() {
+            group_members
+                .get_mut(&link.group_id)
+                .ok_or("驗證器所屬分組不存在。")?
+                .push(usize::MAX);
+        }
+        for link in self.group_memberships.iter() {
+            let &slot = record_slots
+                .get(&link.authenticator_id)
+                .ok_or("分組關聯的驗證器不存在。")?;
+            let position = group_members
+                .get_mut(&link.group_id)
+                .unwrap()
+                .get_mut(link.sort_order as usize)
+                .filter(|v| **v == usize::MAX)
+                .ok_or("分組內的驗證器排序編號必須從 0 開始，且不能重複或跳號。")?;
+            *position = slot;
+        }
+        // One marker per record covers both duplicate and missing links.
+        let mut last_group = vec![usize::MAX; self.authenticators.len()];
+        for (group, rows) in group_members.values().enumerate() {
+            for &slot in rows {
+                if std::mem::replace(&mut last_group[slot], group) == group {
+                    return Err("同一分組內的驗證器重複。".into());
                 }
-                seen[position] = true;
             }
+        }
+        if last_group.contains(&usize::MAX) {
+            return Err("驗證器必須至少屬於一個分組。".into());
         }
         self.service_time_sync.validate()?;
         Ok(VaultIndex {
-            ids: all_ids,
-            group_orders,
+            record_slots,
+            by_secret,
+            by_alias,
+            group_names,
+            group_members,
         })
     }
+}
+
+pub fn validate_entry_name(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(MISSING_ENTRY_NAME.into());
+    }
+    validate_entry_text(value, "名稱")
+}
+
+pub fn validate_description(value: &str) -> Result<(), String> {
+    validate_entry_text(value, "備註")
+}
+
+fn validate_entry_text(value: &str, label: &str) -> Result<(), String> {
+    if value.len() > MAX_ENTRY_CHARS && value.chars().nth(MAX_ENTRY_CHARS).is_some() {
+        return Err(format!("{label}最多 {MAX_ENTRY_CHARS} 個字元。"));
+    }
+    reject_nul(value, label)
+}
+
+/// The alias is optional. Nonempty aliases keep their original case.
+pub fn validate_alias(value: &str) -> Result<(), String> {
+    for (index, ch) in value.chars().enumerate() {
+        if index >= MAX_ALIAS_CHARS
+            || !(ch == ' ' || ch.is_ascii_graphic()
+                || matches!(ch as u32,
+                    0x3007 | 0x3400..=0x4dbf | 0x4e00..=0x9fff |
+                    0xf900..=0xfa6d | 0xfa70..=0xfad9 |
+                    0x20000..=0x2a6df | 0x2a700..=0x2b81d | 0x2b820..=0x2cead |
+                    0x2ceb0..=0x2ebe0 | 0x2ebf0..=0x2ee5d | 0x2f800..=0x2fa1d |
+                    0x30000..=0x3134a | 0x31350..=0x33479
+                ))
+        {
+            return Err(format!(
+                "別名限 {MAX_ALIAS_CHARS} 個字元，可使用漢字、半形英數及英文標點。"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn now_ms() -> i64 {
@@ -589,20 +488,72 @@ pub fn now_ms() -> i64 {
     }
 }
 
-pub fn valid_name(value: &str, limit: usize, label: &str) -> Result<(), String> {
-    if value.trim().is_empty() {
-        return Err(format!("{label}不可為空白。"));
-    }
-    bounded(value, limit, label)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupEditError {
+    DuplicateName,
+    Message(String),
 }
 
-pub fn bounded(value: &str, limit: usize, label: &str) -> Result<(), String> {
-    if value.len() > limit {
-        return Err(format!(
-            "{label}的文字大小為 {} 位元組，超過 {limit} 位元組上限。",
-            value.len()
-        ));
+fn group_char_units(ch: char) -> usize {
+    if ch.is_ascii() || matches!(ch, '\u{ff61}'..='\u{ffdc}' | '\u{ffe8}'..='\u{ffee}') {
+        1
+    } else {
+        2
     }
+}
+
+/// Keep room for unselected text in an editor, or for an import number.
+pub fn group_name_prefix<'a>(text: &'a str, reserved: &str) -> &'a str {
+    let mut units: usize = reserved.chars().map(group_char_units).sum();
+    for (i, ch) in text.char_indices() {
+        units += group_char_units(ch);
+        if units > GROUP_NAME_UNITS {
+            return &text[..i];
+        }
+    }
+    text
+}
+
+fn group_name_too_long(name: &str) -> bool {
+    group_name_prefix(name, "").len() != name.len()
+}
+
+fn assign_import_group_name(name: &mut String, in_use: impl Fn(&str) -> bool) {
+    if !in_use(&name.to_lowercase()) {
+        return;
+    }
+    for number in 2.. {
+        let suffix = format!("({number})");
+        let candidate = format!("{}{suffix}", group_name_prefix(name, &suffix));
+        if !in_use(&candidate.to_lowercase()) {
+            *name = candidate;
+            return;
+        }
+    }
+}
+
+fn validate_group_name(name: &str) -> Result<(), String> {
+    if group_name_too_long(name) {
+        return Err(format!("組名最多 {GROUP_NAME_UNITS} 格。"));
+    }
+    if name.trim().is_empty() {
+        return Err("請輸入分組名稱。".into());
+    }
+    reject_nul(name, "分組名稱")
+}
+
+pub fn validate_new_group_name(
+    name: &str,
+    in_use: impl FnOnce(&str) -> bool,
+) -> Result<(), GroupEditError> {
+    validate_group_name(name).map_err(GroupEditError::Message)?;
+    if in_use(name) {
+        return Err(GroupEditError::DuplicateName);
+    }
+    Ok(())
+}
+
+fn reject_nul(value: &str, label: &str) -> Result<(), String> {
     if value.contains('\0') {
         return Err(format!("{label}含有不支援的隱藏字元（U+0000）。"));
     }

@@ -3,18 +3,18 @@ use crate::runtime::{ExportJob, ExportStage};
 use bnauth_adapters::export_file::Format;
 use std::{path::PathBuf, sync::mpsc};
 
+const FORMATS: [Format; 3] = [Format::WinAuth2Xml, Format::Group, Format::Full];
+
 #[test]
 fn group_preview_counts_the_whole_saved_group_and_cancel_keeps_data_and_selection() {
     let mut ui = GroupUi::new();
     let original = ui.app.runtime.app.current.clone();
     let group = ui.app.model.groups[2].clone();
-    let id = ui.app.model.entries[0].id;
+    ui.app.query = "星港#2037".into();
+    let id = ui.app.visible_ids()[0];
     ui.app.selected.insert(id);
-    ui.app.query = "目前不匹配任何驗證器".into();
-    ui.app.open_group_export(&ui.ctx, group.id);
-    for _ in 0..3 {
-        ui.frame(Vec::new());
-    }
+    ui.app.open_export(&ui.ctx, ExportTarget::Group(group.id));
+    ui.advance(3);
     assert_eq!(ui.points("遊戲帳號").len(), 1);
     assert_eq!(ui.points("匯出此分組的驗證器，共 6 個。").len(), 1);
     assert_eq!(ui.points("分組名稱及組內排序會一併保存。").len(), 1);
@@ -22,27 +22,24 @@ fn group_preview_counts_the_whole_saved_group_and_cancel_keeps_data_and_selectio
     ui.click(ui.point("×"));
     assert!(ui.app.dialog.is_none());
     assert_eq!(ui.app.runtime.app.current, original);
-    assert_eq!(*ui.app.selected, BTreeSet::from([id]));
-    assert_eq!(ui.app.group, 0);
-    assert_eq!(ui.app.query, "目前不匹配任何驗證器");
+    assert_eq!(ui.app.selected, BTreeSet::from([id]));
+    assert_eq!(ui.app.group, original.unwrap().groups[0].id);
+    assert_eq!(ui.app.query, "星港#2037");
 }
 
 fn export_ui() -> GroupUi {
     let mut ui = GroupUi::new();
-    let empty = bnauth_core::VaultSnapshot::new_empty();
-    let vault = bnauth_core::prepare_import(
-        &empty,
+    let mut vault = bnauth_core::VaultSnapshot::new_empty();
+    crate::test_support::add_entry(
+        &mut vault,
+        0,
         "已保存的匯出標題",
         "已保存備註",
-        empty.groups[0].id,
-        bnauth_core::parse_manual("3132333435363738393031323334353637383930", "", "").unwrap(),
-    )
-    .unwrap()
-    .candidate(&empty)
-    .unwrap();
+        "3132333435363738393031323334353637383930",
+    );
+    vault.authenticators[0].alias = "匯出A".into();
     ui.use_memory_vault(vault);
-    ui.app.open_xml_export(&ui.ctx, 0);
-    ui.frame(Vec::new());
+    ui.app.dialog = None;
     ui
 }
 
@@ -57,12 +54,20 @@ fn mock_export_worker(
 
 #[test]
 fn native_dialog_cancel_and_worker_failure_allow_retry_without_saving_the_vault() {
+    let directory = export_directory();
     let mut ui = export_ui();
+    ui.app.runtime.path = directory.join("BNAuth.bnauth");
+    ui.app.open_export(
+        &ui.ctx,
+        ExportTarget::Xml(ui.app.model.entries[0].record.id),
+    );
+    ui.frame(Vec::new());
     let original = ui.app.runtime.app.current.clone();
     let error = bnauth_core::ErrorCode::DeleteFailed
         .manual_delete(r"C:\備份\.BNAuth-export-test.tmp")
         .to_string();
     let tx = mock_export_worker(&mut ui, ExportStage::WriteFile);
+    assert!(ui.app.runtime.close_blocked());
     ui.app.runtime.close_requested = true;
     tx.send(Err(error.clone())).unwrap();
     ui.app.poll_runtime(&ui.ctx);
@@ -77,66 +82,160 @@ fn native_dialog_cancel_and_worker_failure_allow_retry_without_saving_the_vault(
 
     ui.frame(Vec::new());
     assert_eq!(ui.points(&error).len(), 1);
-    assert_eq!(ui.points("另存新檔").len(), 1);
+    let path = directory.join("retry.xml");
+    start_export(&mut ui, path.clone());
+    ui.frame(Vec::new());
+    assert!(ui.points(&error).is_empty());
+    finish_export(&mut ui);
+    assert!(ui.app.dialog.is_none());
+    let xml = std::fs::read_to_string(&path).unwrap();
+    assert!(xml.contains("已保存的匯出標題"));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
     assert_eq!(ui.app.runtime.app.current, original);
     assert!(!ui.app.runtime.app.saving);
-    assert!(ui.app.runtime.sync_rx.is_none());
+    assert_eq!(ui.app.runtime.sync_requests, 0);
+}
+
+fn finish_export(ui: &mut GroupUi) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.app.runtime.export_job.is_some() {
+        assert!(Instant::now() < deadline, "export did not finish");
+        ui.app.poll_file_export(&ui.ctx);
+        std::thread::yield_now();
+    }
+}
+
+fn export_directory() -> PathBuf {
+    let path = std::env::temp_dir().join(format!("BNAuth-export-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).unwrap();
+    path
+}
+
+fn start_export(ui: &mut GroupUi, path: PathBuf) {
+    ui.advance(3);
+    assert_eq!(ui.points("另存新檔").len(), 1);
+    assert!(ui.app.runtime.export_job.is_none());
+    let chooser = mock_export_worker(ui, ExportStage::ChoosePath);
+    chooser.send(Ok(Some(path))).unwrap();
+    ui.app.poll_file_export(&ui.ctx);
+    assert!(ui.app.runtime.export_job.is_some());
+}
+
+#[test]
+fn read_only_exports_use_committed_memberships_without_saving() {
+    let directory = export_directory();
+    let mut ui = GroupUi::new();
+    ui.app.dialog = None;
+    let mut source = full_restore_ui_tests::source();
+    source.authenticators[1].description = "alias-owner@example.invalid".into();
+    source.group_memberships.push(bnauth_core::GroupMembership {
+        group_id: source.groups[0].id,
+        authenticator_id: source.authenticators[1].id,
+        sort_order: 0,
+    });
+    for slot in 2..24 {
+        crate::test_support::add_sample(&mut source, 0, &format!("驗證器 {slot:02}"), "私人備註");
+    }
+    ui.use_memory_vault(source.clone());
+    ui.app.runtime.path = directory.join("BNAuth.bnauth");
+    ui.app.open_full_restore(&ui.ctx);
+    assert!(matches!(ui.app.dialog, Some(Dialog::FullRestore(_))));
+    ui.app.dialog = None;
+    ui.app.runtime.app.repository_state.read_only = true;
+    ui.app.open_full_restore(&ui.ctx);
+    assert!(ui.app.dialog.is_none());
+    for format in FORMATS {
+        match format {
+            Format::WinAuth2Xml => ui.app.open_export(
+                &ui.ctx,
+                ExportTarget::Xml(ui.app.model.entries[1].record.id),
+            ),
+            Format::Group => ui
+                .app
+                .open_export(&ui.ctx, ExportTarget::Group(ui.app.model.groups[1].id)),
+            Format::Full => ui.app.open_export(&ui.ctx, ExportTarget::Full),
+        }
+        assert!(matches!(ui.app.dialog, Some(Dialog::Export(_))));
+        let path = directory.join(format!("export.{}", format.extension()));
+        start_export(&mut ui, path.clone());
+        finish_export(&mut ui);
+        assert!(ui.app.dialog.is_none(), "{} 匯出失敗", format.label());
+
+        assert_eq!(path.extension().unwrap(), format.extension());
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        match format {
+            Format::WinAuth2Xml => {
+                let xml = std::str::from_utf8(&bytes).unwrap();
+                assert!(xml.contains(&source.authenticators[1].name));
+                assert!(xml.contains(&source.authenticators[1].description));
+                assert!(!xml.contains(&source.authenticators[1].alias));
+            }
+            Format::Group => {
+                let exported = bnauth_adapters::native::decode_group(&bytes).unwrap();
+                // The fixture stores the two records in reverse group order.
+                let mut expected = source.clone();
+                expected.scope = "group".into();
+                expected.groups = vec![source.groups[1].clone()].into();
+                expected.groups[0].sort_order = 0;
+                expected.authenticators.truncate(2);
+                expected.authenticators.reverse();
+                expected
+                    .group_memberships
+                    .retain(|link| link.group_id == source.groups[1].id);
+                assert_eq!(exported, expected);
+            }
+            Format::Full => assert_eq!(bnauth_adapters::native::decode(&bytes).unwrap(), source),
+        }
+        assert_eq!(ui.app.runtime.app.current.as_deref(), Some(&source));
+        assert!(!ui.app.runtime.app.has_pending() && !ui.app.runtime.app.saving);
+        assert!(ui.app.runtime.app.repository_state.read_only);
+        assert_eq!(ui.app.runtime.sync_requests, 0);
+    }
+    std::fs::remove_dir(directory).unwrap();
 }
 
 #[test]
 fn exports_use_the_clock_at_path_selection_and_release_the_close_guard_after_writing() {
-    for format in [Format::WinAuth2Xml, Format::Group, Format::Full] {
+    let directory = export_directory();
+    for format in FORMATS {
         let mut ui = export_ui();
+        ui.app.runtime.path = directory.join("BNAuth.bnauth");
+        let tx = ui.start_manual_sync();
         match format {
-            Format::WinAuth2Xml => {}
-            Format::Group => ui.app.open_group_export(&ui.ctx, 0),
-            Format::Full => ui.app.open_full_backup(&ui.ctx),
+            Format::WinAuth2Xml => ui.app.open_export(
+                &ui.ctx,
+                ExportTarget::Xml(ui.app.model.entries[0].record.id),
+            ),
+            Format::Group => ui
+                .app
+                .open_export(&ui.ctx, ExportTarget::Group(ui.app.model.default_group())),
+            Format::Full => ui.app.open_export(&ui.ctx, ExportTarget::Full),
         }
+        ui.frame(Vec::new());
         let Some(Dialog::Export(form)) = &ui.app.dialog else {
             panic!("Expected export preview");
         };
-        match format {
-            Format::Group => {
-                assert_eq!(form.name(), "預設");
-                assert_eq!(form.filename_stem(), "Default");
-            }
-            Format::WinAuth2Xml => assert_eq!(form.filename_stem(), "已保存的匯出標題"),
-            Format::Full => assert_eq!(form.filename_stem(), "BNAuth"),
+        if format == Format::Group {
+            assert_eq!(form.name(&ui.app.model), "預設");
         }
-        let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
-        let directory = std::env::temp_dir();
-        ui.app.runtime.path = directory.join("BNAuth-test-primary.bnauth");
-        let path = directory.join(format!(
-            "BNAuth-test-{}.{}",
-            uuid::Uuid::new_v4(),
-            format.extension()
-        ));
+        let original = ui.current().clone();
+        let path = directory.join(format!("export.{}", format.extension()));
         let chooser = mock_export_worker(&mut ui, ExportStage::ChoosePath);
-        ui.frame(Vec::new());
-        ui.click(ui.point("×"));
-        assert!(matches!(ui.app.dialog, Some(Dialog::Export(_))));
-
         // Both replies are ready on the first poll after the native chooser returns.
-        let instant = Instant::now();
-        let wall = bnauth_core::now_ms();
-        let sample =
-            bnauth_core::clock::validate_sample(wall + 820, wall, wall, instant, instant).unwrap();
+        let sample = crate::test_support::sample(820);
         let record = sample.record.clone();
-        let (tx, rx) = mpsc::channel();
-        ui.app.runtime.sync_rx = Some(rx);
-        ui.app.runtime.sync_manual = true;
         tx.send(Ok(sample)).unwrap();
         chooser.send(Ok(Some(path.clone()))).unwrap();
         ui.app.poll_runtime(&ui.ctx);
+        ui.frame(Vec::new());
+        ui.click(ui.point("×"));
+        assert!(matches!(ui.app.dialog, Some(Dialog::Export(_))));
         assert_eq!(ui.app.runtime.app.current.as_deref(), Some(&original));
         assert!(ui.app.runtime.close_blocked());
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while ui.app.runtime.export_job.is_some() {
-            assert!(Instant::now() < deadline, "export did not finish");
-            ui.app.poll_file_export(&ui.ctx);
-            std::thread::yield_now();
-        }
+        finish_export(&mut ui);
         let installed = std::fs::canonicalize(&path).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
@@ -144,11 +243,11 @@ fn exports_use_the_clock_at_path_selection_and_release_the_close_guard_after_wri
         let notice = format!(
             "已匯出{}：{}",
             format.label(),
-            file_export::display_export_path(&installed)
+            file_export::display_file_path(&installed)
         );
         assert_eq!(
             ui.app.notifications.visible(Instant::now()),
-            Some(notice.as_str())
+            [notice.as_str()]
         );
         match format {
             Format::WinAuth2Xml => {
@@ -169,38 +268,32 @@ fn exports_use_the_clock_at_path_selection_and_release_the_close_guard_after_wri
         }
         // The earlier manual sync is the only reason for a vault commit.
         wait_runtime(&mut ui);
-        let current = ui.app.runtime.app.current.as_deref().unwrap();
+        let current = ui.current();
         assert_eq!(current.revision, original.revision + 1);
+        assert_eq!(current.authenticators, original.authenticators);
         assert_eq!(current.service_time_sync.battlenet.as_ref(), Some(&record));
-        assert_eq!(ui.app.runtime.sync_requests, 0);
+        assert_eq!(ui.app.runtime.sync_requests, 1);
         assert!(!ui.app.runtime.close_blocked());
     }
+    std::fs::remove_dir(directory).unwrap();
 }
 
 #[test]
-fn export_location_display_preserves_unc_and_volume_guid_paths() {
-    use crate::app::file_export::display_export_path;
+fn export_location_display_preserves_local_paths_that_require_verbatim_syntax() {
+    use crate::app::file_export::display_file_path;
     for (actual, displayed) in [
         (r"\\?\D:\繁體目錄\匯出.xml", r"D:\繁體目錄\匯出.xml"),
-        (
-            r"\\?\UNC\server\share\繁體目錄\匯出.xml",
-            r"\\server\share\繁體目錄\匯出.xml",
-        ),
         (
             r"\\?\Volume{12345678-1234-1234-1234-123456789012}\匯出.xml",
             r"\\?\Volume{12345678-1234-1234-1234-123456789012}\匯出.xml",
         ),
         (r"\\?\D:\保留尾點.\匯出.xml", r"\\?\D:\保留尾點.\匯出.xml"),
-        (
-            r"\\?\UNC\server\share\保留空白 \匯出.xml",
-            r"\\?\UNC\server\share\保留空白 \匯出.xml",
-        ),
+        (r"\\?\D:\保留空白 \匯出.xml", r"\\?\D:\保留空白 \匯出.xml"),
         (r"\\?\D:\NUL\匯出.xml", r"\\?\D:\NUL\匯出.xml"),
         (r"\\?\D:\繁體目錄\NUL.xml", r"\\?\D:\繁體目錄\NUL.xml"),
-        (r"\\server\share\匯出.xml", r"\\server\share\匯出.xml"),
     ] {
-        assert_eq!(display_export_path(std::path::Path::new(actual)), displayed);
+        assert_eq!(display_file_path(std::path::Path::new(actual)), displayed);
     }
     let long = format!(r"\\?\D:\{}\匯出.xml", "長".repeat(260));
-    assert_eq!(display_export_path(std::path::Path::new(&long)), long);
+    assert_eq!(display_file_path(std::path::Path::new(&long)), long);
 }

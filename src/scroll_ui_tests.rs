@@ -2,7 +2,7 @@ use super::*;
 
 fn ready_list() -> GroupUi {
     let mut ui = GroupUi::new();
-    let vault = large_list_vault();
+    let vault = list_vault(1_000);
     ui.use_memory_vault(vault);
     ui.app.dialog = None;
     for _ in 0..3 {
@@ -12,27 +12,16 @@ fn ready_list() -> GroupUi {
 }
 
 fn frame(ui: &mut GroupUi, events: Vec<egui::Event>) {
-    ui.time += 0.1;
-    let mut input = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, ui.size)),
-        time: Some(ui.time),
-        events,
-        ..Default::default()
-    };
-    let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
-    viewport.native_pixels_per_point = Some(1.0);
-    viewport.maximized = Some(false);
-    viewport.minimized = Some(false);
-    viewport.outer_rect = Some(Rect::from_min_size(Pos2::new(100.0, 60.0), ui.size));
-    viewport.inner_rect = viewport.outer_rect;
-    let ctx = ui.ctx.clone();
-    let mut native_frame = eframe::Frame::_new_kittest();
-    let mut output = ctx.run_ui(input, |root| {
-        eframe::App::logic(&mut ui.app, root.ctx(), &mut native_frame);
-        eframe::App::ui(&mut ui.app, root, &mut native_frame);
-    });
-    output.textures_delta.clear();
-    ui.shapes = output.shapes;
+    // Scroll tests advance 100 ms per frame, including the usual 40 ms.
+    ui.time += 0.06;
+    let mut input = lifecycle_ui_tests::viewport_input(ui, ui.size, false, false, false);
+    input.events = events;
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .occluded = None;
+    ui.app_frame(input);
 }
 
 fn settle(ui: &mut GroupUi) {
@@ -42,19 +31,7 @@ fn settle(ui: &mut GroupUi) {
 }
 
 fn scroll_down(ui: &mut GroupUi) {
-    frame(
-        ui,
-        vec![
-            egui::Event::PointerMoved(Pos2::new(100.0, 230.0)),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: Vec2::new(0.0, -100_000.0),
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Wheel,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ],
-    );
+    frame(ui, wheel_events(Pos2::new(100.0, 230.0), -100_000.0));
     settle(ui);
 }
 
@@ -62,15 +39,7 @@ fn click(ui: &mut GroupUi, point: Pos2) {
     for pressed in [true, false] {
         frame(
             ui,
-            vec![
-                egui::Event::PointerMoved(point),
-                egui::Event::PointerButton {
-                    pos: point,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
+            click_events(point, egui::PointerButton::Primary, pressed),
         );
     }
     frame(ui, Vec::new());
@@ -82,25 +51,13 @@ fn replace_query(ui: &mut GroupUi, query: &str) {
     frame(
         ui,
         vec![
-            egui::Event::Key {
-                key: egui::Key::A,
-                physical_key: Some(egui::Key::A),
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers {
-                    ctrl: true,
-                    command: true,
-                    ..Default::default()
-                },
-            },
+            key_event(
+                egui::Key::A,
+                true,
+                egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            ),
             egui::Event::Text(query.into()),
-            egui::Event::Key {
-                key: egui::Key::A,
-                physical_key: Some(egui::Key::A),
-                pressed: false,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            },
+            key_event(egui::Key::A, false, egui::Modifiers::NONE),
         ],
     );
     assert_eq!(ui.app.query, query);
@@ -109,7 +66,7 @@ fn replace_query(ui: &mut GroupUi, query: &str) {
 #[test]
 fn search_query_history_keeps_scroll_state_bounded_without_saving() {
     let mut ui = ready_list();
-    let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
+    let original = ui.current().clone();
     let token = ui.app.model.change_token();
     ui.app.query = "row".into();
     frame(&mut ui, Vec::new());
@@ -151,44 +108,58 @@ fn changed_query_resets_on_first_frame_and_unchanged_query_keeps_scroll() {
     assert!(!ui.points("Row 0000").is_empty());
     scroll_down(&mut ui);
     assert!(!ui.points("Row 0999").is_empty());
-    // An ordinary model refresh must not reset an unchanged search.
-    let previous_revision = ui.app.runtime.app.current.as_deref().unwrap().revision;
-    ui.submit_group("New empty group");
+    // Editing a visible result that still matches must keep the current scroll.
+    let previous_revision = ui.current().revision;
+    let more = Pos2::new(ui.size.x - 36.0, ui.point("Row 0998").y + 29.0);
+    click(&mut ui, more);
+    let edit = ui.point("編輯");
+    click(&mut ui, edit);
+    let Some(Dialog::Edit {
+        fields: EntryFields { name, .. },
+        ..
+    }) = &mut ui.app.dialog
+    else {
+        panic!("expected the selected search result's editor");
+    };
+    assert_eq!(name.as_str(), "Row 0998");
+    name.push_str(" renamed");
+    settle(&mut ui);
+    let apply = ui.point("套用");
+    click(&mut ui, apply);
     wait_runtime(&mut ui);
     settle(&mut ui);
+    assert_eq!(ui.app.query, "row 0");
+    assert!(!ui.points("Row 0998 renamed").is_empty());
     assert!(!ui.points("Row 0999").is_empty());
-    assert_eq!(
-        ui.app.runtime.app.current.as_deref().unwrap().revision,
-        previous_revision + 1
-    );
+    assert_eq!(ui.current().revision, previous_revision + 1);
 }
 
 #[test]
 fn ordinary_group_scroll_positions_survive_switching_and_search() {
     let mut ui = ready_list();
-    let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
+    let original = ui.current().clone();
     let token = ui.app.model.change_token();
     scroll_down(&mut ui);
     assert!(!ui.points("Row 0099").is_empty());
-    ui.app.switch_group(1);
+    ui.app.switch_group(original.groups[1].id);
     settle(&mut ui);
     assert!(!ui.points("Row 0100").is_empty());
     scroll_down(&mut ui);
     assert!(!ui.points("Row 0199").is_empty());
-    ui.app.switch_group(0);
+    ui.app.switch_group(original.groups[0].id);
     settle(&mut ui);
     assert!(!ui.points("Row 0099").is_empty());
     ui.app.query = "row".into();
     settle(&mut ui);
     scroll_down(&mut ui);
     assert!(!ui.points("Row 0999").is_empty());
-    ui.app.switch_group(1);
+    ui.app.switch_group(original.groups[1].id);
     settle(&mut ui);
     assert!(!ui.points("Row 0999").is_empty());
     ui.app.query.clear();
     settle(&mut ui);
     assert!(!ui.points("Row 0199").is_empty());
-    ui.app.switch_group(0);
+    ui.app.switch_group(original.groups[0].id);
     settle(&mut ui);
     assert!(!ui.points("Row 0099").is_empty());
     assert_eq!(ui.app.model.change_token(), token);

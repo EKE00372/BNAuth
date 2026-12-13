@@ -1,31 +1,17 @@
 use super::*;
 
 fn frame(ui: &mut GroupUi, events: Vec<egui::Event>) {
-    ui.time += 0.04;
     // ui.size is physical here, matching egui-winit across GUI zoom changes.
     let pixels_per_point = ui.ctx.zoom_factor();
     let size = ui.size / pixels_per_point;
     let origin = Pos2::new(100.0, 60.0) / pixels_per_point;
-    let mut input = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-        time: Some(ui.time),
-        events,
-        ..Default::default()
-    };
+    let mut input = lifecycle_ui_tests::viewport_input(ui, size, false, false, false);
+    input.events = events;
     let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
-    viewport.native_pixels_per_point = Some(1.0);
-    viewport.maximized = Some(false);
-    viewport.minimized = Some(false);
+    viewport.occluded = None;
     viewport.outer_rect = Some(Rect::from_min_size(origin, size));
     viewport.inner_rect = viewport.outer_rect;
-    let ctx = ui.ctx.clone();
-    let mut native_frame = eframe::Frame::_new_kittest();
-    let mut output = ctx.run_ui(input, |root| {
-        eframe::App::logic(&mut ui.app, root.ctx(), &mut native_frame);
-        eframe::App::ui(&mut ui.app, root, &mut native_frame);
-    });
-    output.textures_delta.clear();
-    ui.shapes = output.shapes;
+    ui.app_frame(input);
 }
 
 fn click(ui: &mut GroupUi, label: &str) {
@@ -33,132 +19,160 @@ fn click(ui: &mut GroupUi, label: &str) {
     for pressed in [true, false] {
         frame(
             ui,
+            click_events(point, egui::PointerButton::Primary, pressed),
+        );
+    }
+}
+
+fn press_key(ui: &mut GroupUi, key: egui::Key, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        frame(
+            ui,
             vec![
-                egui::Event::PointerMoved(point),
-                egui::Event::PointerButton {
-                    pos: point,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
+                egui::Event::ModifiersChanged(modifiers),
+                key_event(key, pressed, modifiers),
             ],
         );
     }
-    // Keep the release frame: opening a confirmation must already paint its top.
-}
-
-fn scroll_to_tail(ui: &mut GroupUi) {
-    let pointer = ui.dialog_content_rect().min + Vec2::new(60.0, 90.0);
-    frame(
-        ui,
-        vec![
-            egui::Event::PointerMoved(pointer),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: Vec2::new(0.0, -100_000.0),
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Wheel,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ],
-    );
-    for _ in 0..30 {
-        frame(ui, Vec::new());
-    }
-}
-
-fn visible_group_rows(ui: &GroupUi) -> Vec<usize> {
-    (100..200)
-        .filter(|row| !ui.points(&format!("Row {row:04} · Group 1")).is_empty())
-        .collect()
 }
 
 #[test]
-fn each_delete_batch_starts_at_the_top_without_resetting_an_open_batch_or_saving() {
+fn cancelled_batch_deletion_shows_its_group_without_saving() {
     let mut ui = GroupUi::new();
-    let vault = large_list_vault();
+    let vault = list_vault(1_000);
     ui.use_memory_vault(vault.clone());
     ui.app.dialog = None;
     for _ in 0..4 {
         frame(&mut ui, Vec::new());
     }
     let token = ui.app.model.change_token();
-    click(&mut ui, "根據名稱查找");
-    for (key, modifiers) in [
-        (egui::Key::ArrowDown, egui::Modifiers::NONE),
-        (egui::Key::A, egui::Modifiers::CTRL),
-        (egui::Key::Delete, egui::Modifiers::NONE),
-    ] {
-        for pressed in [true, false] {
-            frame(
-                &mut ui,
-                vec![
-                    egui::Event::ModifiersChanged(modifiers),
-                    egui::Event::Key {
-                        key,
-                        physical_key: Some(key),
-                        pressed,
-                        repeat: false,
-                        modifiers,
-                    },
-                ],
-            );
-        }
-    }
+    click(&mut ui, "Row 0000");
+    press_key(&mut ui, egui::Key::A, egui::Modifiers::CTRL);
+    press_key(&mut ui, egui::Key::Delete, egui::Modifiers::NONE);
     assert_eq!(ui.app.selected.len(), 100);
-    assert!(!ui.points("Row 0000 · 預設").is_empty());
-    scroll_to_tail(&mut ui);
-    assert!(!ui.points("Row 0099 · 預設").is_empty());
+    assert_eq!(ui.points("刪除「預設」分組內的 100 個驗證器。").len(), 1);
+    assert!(
+        ui.points("刪除後，這些驗證器會從所有分組中移除。")
+            .is_empty()
+    );
     click(&mut ui, "×");
     assert!(ui.app.dialog.is_none());
     frame(&mut ui, Vec::new());
     click(&mut ui, "Group 1");
-    assert_eq!(ui.app.group, 1);
+    assert_eq!(ui.app.group, vault.groups[1].id);
     click(&mut ui, "全選");
     assert_eq!(ui.app.selected.len(), 100);
     click(&mut ui, "刪除");
-    assert!(!ui.points("Row 0100 · Group 1").is_empty());
-    assert!(ui.points("Row 0199 · Group 1").is_empty());
-    let scroll_states = ui.ctx.data(|data| data.count::<egui::scroll_area::State>());
-
-    scroll_to_tail(&mut ui);
-    assert!(!ui.points("Row 0199 · Group 1").is_empty());
-    // Reflow preserves the current offset, rather than forcing the tail to stay
-    // anchored when rounded line heights change with the GUI scale.
-    for (width, zoom) in [(360.0, 1.0), (500.0, 1.25), (400.0, 1.0)] {
-        ui.size.x = width;
-        ui.ctx.set_zoom_factor(zoom);
-        frame(&mut ui, Vec::new());
-        let first_frame = visible_group_rows(&ui);
-        assert!(!first_frame.is_empty());
-        assert!(
-            first_frame[0] > 100,
-            "an open batch must not reset to the top"
-        );
-        for _ in 0..4 {
-            frame(&mut ui, Vec::new());
-        }
-        assert_eq!(
-            visible_group_rows(&ui),
-            first_frame,
-            "reflow must settle in its first frame"
-        );
-    }
-    scroll_to_tail(&mut ui);
-    assert!(!ui.points("Row 0199 · Group 1").is_empty());
-
-    // Reopening even the same selection is a fresh confirmation, with stable IDs.
+    assert_eq!(ui.points("刪除「Group 1」分組內的 100 個驗證器。").len(), 1);
     click(&mut ui, "×");
-    frame(&mut ui, Vec::new());
-    click(&mut ui, "刪除");
-    assert!(!ui.points("Row 0100 · Group 1").is_empty());
-    assert!(ui.points("Row 0199 · Group 1").is_empty());
-    assert_eq!(
-        ui.ctx.data(|data| data.count::<egui::scroll_area::State>()),
-        scroll_states
-    );
+    assert!(ui.app.dialog.is_none());
+    assert_eq!(ui.app.selected.len(), 100);
     assert_eq!(ui.app.model.snapshot(), vault);
     assert_eq!(ui.app.runtime.app.current.as_deref(), Some(&vault));
     assert_eq!(ui.app.model.change_token(), token);
     assert!(!ui.app.runtime.app.saving && !ui.app.runtime.app.has_pending());
+}
+
+#[test]
+fn shared_records_are_counted_once_and_search_deletion_removes_all_memberships() {
+    let mut ui = GroupUi::new();
+    ui.size = MINIMUM_SIZE;
+    let mut vault = list_vault(1_000);
+    vault.authenticators[0].name = "SharedA".into();
+    vault.authenticators[101].name = "SharedB".into();
+    let deleted = [vault.authenticators[0].id, vault.authenticators[101].id];
+    vault.group_memberships.push(bnauth_core::GroupMembership {
+        group_id: vault.groups[1].id,
+        authenticator_id: deleted[0],
+        sort_order: 100,
+    });
+    ui.use_memory_vault(vault.clone());
+    ui.app.dialog = None;
+    for _ in 0..4 {
+        frame(&mut ui, Vec::new());
+    }
+    let survivors = [2, 4, 995].map(|row| vault.authenticators[row].id);
+    click(&mut ui, "SharedA");
+    frame(&mut ui, Vec::new());
+    click(&mut ui, "刪除");
+    assert_eq!(ui.points("刪除後，此驗證器會從所有分組中移除。").len(), 1);
+    assert_eq!(ui.points("SharedA · 預設／Group 1").len(), 1);
+    click(&mut ui, "×");
+    assert_eq!(ui.app.selected, BTreeSet::from([deleted[0]]));
+    assert_eq!(ui.app.runtime.app.current.as_deref(), Some(&vault));
+    frame(&mut ui, Vec::new());
+    click(&mut ui, "根據名稱查找");
+    frame(&mut ui, vec![egui::Event::Text("sHaReD".into())]);
+    assert!(ui.app.selected.is_empty());
+    assert_eq!(ui.app.visible_ids(), deleted);
+    click(&mut ui, "SharedA");
+    press_key(&mut ui, egui::Key::A, egui::Modifiers::CTRL);
+    assert_eq!(ui.app.selected, BTreeSet::from(deleted));
+    assert_eq!(ui.points("已選 2").len(), 1);
+    assert_eq!(ui.points("取消全選").len(), 1);
+    assert!(ui.points("移動").is_empty());
+    press_key(&mut ui, egui::Key::Delete, egui::Modifiers::NONE);
+    assert_eq!(ui.points("刪除搜尋結果中選取的 2 個驗證器。").len(), 1);
+    assert_eq!(ui.points("刪除後，這些驗證器會從所有分組中移除。").len(), 1);
+    click(&mut ui, "確認");
+    wait_runtime(&mut ui);
+    frame(&mut ui, Vec::new());
+    assert!(ui.app.selected.is_empty());
+    assert_eq!(ui.app.query, "sHaReD");
+    assert!(ui.app.visible_ids().is_empty());
+    assert_eq!(ui.app.model.group_count(vault.groups[0].id), 99);
+    assert_eq!(ui.app.model.group_count(vault.groups[1].id), 99);
+    assert_eq!(ui.app.model.group_count(vault.groups[2].id), 100);
+    let saved = ui.current();
+    saved.validate().unwrap();
+    assert_eq!(saved.revision, vault.revision + 1);
+    assert_eq!(saved.authenticators.len(), vault.authenticators.len() - 2);
+    assert_eq!(
+        saved.group_memberships.len(),
+        vault.group_memberships.len() - 3
+    );
+    assert!(
+        saved
+            .authenticators
+            .iter()
+            .all(|record| !deleted.contains(&record.id))
+    );
+    assert!(
+        saved
+            .group_memberships
+            .iter()
+            .all(|link| !deleted.contains(&link.authenticator_id))
+    );
+    assert_eq!(&ui.app.model.snapshot(), saved);
+
+    // Select all remaining search results, keep three nonadjacent rows, then
+    // delete the rest of the vault. The second pass uses the updated projection.
+    ui.app.query = "row".into();
+    for keep in [survivors.as_slice(), &[]] {
+        frame(&mut ui, Vec::new());
+        click(&mut ui, "全選");
+        for id in keep {
+            assert!(ui.app.selected.remove(id));
+        }
+        frame(&mut ui, Vec::new());
+        click(&mut ui, "刪除");
+        frame(&mut ui, Vec::new());
+        let count = ui.app.visible_ids().len() - keep.len();
+        assert_eq!(
+            ui.points(&format!("刪除搜尋結果中選取的 {count} 個驗證器。"))
+                .len(),
+            1
+        );
+        click(&mut ui, "確認");
+        wait_runtime(&mut ui);
+        frame(&mut ui, Vec::new());
+        assert!(ui.app.selected.is_empty());
+        assert_eq!(ui.app.visible_ids(), keep);
+        let saved = ui.current();
+        saved.validate().unwrap();
+        assert_eq!(saved.groups, vault.groups);
+        assert_eq!(saved.authenticators.len(), keep.len());
+        assert_eq!(saved.group_memberships.len(), keep.len());
+        assert_eq!(&ui.app.model.snapshot(), saved);
+    }
 }

@@ -1,6 +1,6 @@
 //! Single-authenticator WinAuth 2 XML, independently written from its file format.
 //! The original reader ignores our namespaced metadata; its writer drops it.
-use bnauth_core::{Authenticator, MAX_DESCRIPTION_BYTES, MAX_NAME_BYTES, display_serial};
+use bnauth_core::{Authenticator, display_serial};
 use std::fmt::Write;
 use zeroize::Zeroizing;
 
@@ -21,15 +21,15 @@ fn validate_record(record: &Authenticator) -> Result<(), String> {
     if record.digits != 8 || record.algorithm != "SHA1" || record.period_secs != 30 {
         return Err("WinAuth2 匯出需要八位碼、SHA1 與 30 秒週期。".into());
     }
-    bnauth_core::valid_name(&record.name, MAX_NAME_BYTES, "名稱")?;
-    bnauth_core::bounded(&record.description, MAX_DESCRIPTION_BYTES, "備註")?;
+    bnauth_core::validate_entry_name(&record.name)?;
+    bnauth_core::validate_description(&record.description)?;
     if let Some(serial) = &record.serial
         && bnauth_core::normalize_serial(serial)?.as_deref() != Some(serial.as_str())
     {
         return Err("序號尚未正規化，無法匯出。".into());
     }
     if let Some(code) = &record.restore_code {
-        bnauth_core::valid_name(code, 64, "還原碼")?;
+        bnauth_core::validate_restore(code)?;
     }
     Ok(())
 }

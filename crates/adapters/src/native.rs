@@ -1,19 +1,14 @@
 //! Readable UTF-8 JSON working files with strict schema and size validation.
 use crate::{read_file_bytes, read_io_error};
-use bnauth_core::{
-    AuthenticatorFields, AuthenticatorRecord, ErrorCode, Group, GroupFields, ServiceTimeSync, Uuid,
-    ValidatedBackup, VaultFile, VaultSnapshot,
-};
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use bnauth_core::{AuthenticatorRecord, ErrorCode, Secret, Uuid, ValidatedBackup, VaultSnapshot};
+use serde::Serialize;
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::{
-    borrow::Cow,
-    fmt,
+    fs::File,
     io::{self, Write},
+    path::Path,
 };
-use std::{fs::File, path::Path};
 use zeroize::Zeroizing;
 
 pub const MAX_FILE: usize = 32 * 1024 * 1024;
@@ -29,16 +24,20 @@ pub(crate) fn json_decode_calls() -> usize {
 }
 
 #[derive(Default)]
-struct LimitedWriter {
-    bytes: Zeroizing<Vec<u8>>,
+struct LimitedWriter<'a> {
+    output: Option<&'a mut Vec<u8>>,
+    size: usize,
 }
 
-impl Write for LimitedWriter {
+impl Write for LimitedWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_FILE - self.bytes.len() {
+        if bytes.len() > MAX_FILE - self.size {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        self.bytes.extend_from_slice(bytes);
+        if let Some(output) = &mut self.output {
+            output.extend_from_slice(bytes);
+        }
+        self.size += bytes.len();
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -48,13 +47,13 @@ impl Write for LimitedWriter {
 
 pub fn encode(snapshot: &VaultSnapshot) -> Result<Zeroizing<Vec<u8>>, String> {
     snapshot.validate()?;
-    encode_validated(&snapshot.file_view())
+    encode_validated(snapshot)
 }
 
 /// Encode a committed full vault or its validated group export after replacing
 /// only the shared clock. Use `encode` or `encode_group` for unvalidated input.
 pub fn encode_backup_from_validated(
-    snapshot: &VaultFile<'_>,
+    snapshot: &VaultSnapshot,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     snapshot.service_time_sync.validate()?;
     encode_validated(snapshot)
@@ -62,12 +61,22 @@ pub fn encode_backup_from_validated(
 
 pub fn encode_group(snapshot: &VaultSnapshot) -> Result<Zeroizing<Vec<u8>>, String> {
     snapshot.validate_group_export()?;
-    encode_validated(&snapshot.file_view())
+    encode_validated(snapshot)
 }
 
 /// Serialize validated data with the native file-size limit.
-pub(crate) fn encode_validated(snapshot: &VaultFile<'_>) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut body = LimitedWriter::default();
+pub(crate) fn encode_validated(snapshot: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    let writer = LimitedWriter {
+        output: Some(&mut bytes),
+        size: 0,
+    };
+    write_native(snapshot, writer)?;
+    Ok(bytes)
+}
+
+/// Binding preflight uses exactly the same formatter and trailing newline as a save.
+fn write_native(snapshot: &impl Serialize, mut body: LimitedWriter<'_>) -> Result<usize, String> {
     let encode_error = |kind| {
         let code = if kind == Some(io::ErrorKind::FileTooLarge) {
             ErrorCode::FileTooLarge
@@ -80,7 +89,43 @@ pub(crate) fn encode_validated(snapshot: &VaultFile<'_>) -> Result<Zeroizing<Vec
         .map_err(|error| encode_error(error.io_error_kind()))?;
     body.write_all(b"\n")
         .map_err(|error| encode_error(Some(error.kind())))?;
-    Ok(body.bytes)
+    Ok(body.size)
+}
+
+pub(crate) fn next_revision(revision: u64) -> Result<u64, String> {
+    revision
+        .checked_add(1)
+        .ok_or_else(|| "資料檔的保存次數已達上限，無法繼續保存。".into())
+}
+
+/// Return the projected size, stopping at the native limit. The caller supplies
+/// the effective clock and the largest possible insertion
+/// position, since the destination can still change after the account is bound.
+pub fn check_binding_size(
+    vault: &VaultSnapshot,
+    name: &str,
+    description: &str,
+    alias: &str,
+    max_order: u32,
+) -> Result<usize, String> {
+    // UUIDs, the hexadecimal secret and both normalized response fields have
+    // fixed ASCII lengths. These placeholders are only passed to a byte counter.
+    let record = AuthenticatorRecord {
+        id: Uuid::nil(),
+        name: name.into(),
+        description: description.into(),
+        alias: alias.into(),
+        secret: Secret::from_bytes([0; 20]),
+        serial: Some("US000000000000".into()),
+        restore_code: Some("0000000000".into()),
+        digits: 8,
+        algorithm: "SHA1".into(),
+        period_secs: 30,
+    };
+    let mut projected = vault.clone();
+    projected.revision = next_revision(vault.revision)?;
+    projected.append_authenticator(record.into(), Uuid::nil(), max_order);
+    write_native(&projected, LimitedWriter::default())
 }
 
 pub fn decode(bytes: &[u8]) -> Result<VaultSnapshot, String> {
@@ -102,11 +147,11 @@ pub fn read_full(path: &Path) -> Result<VaultSnapshot, String> {
 }
 
 pub fn read_group_for_import(path: &Path) -> Result<ValidatedBackup, String> {
-    decode_scoped(&read_bytes(path)?, true)
+    ValidatedBackup::new(parse_snapshot(&read_bytes(path)?)?, true)
 }
 
 pub fn read_full_for_restore(path: &Path) -> Result<ValidatedBackup, String> {
-    decode_scoped(&read_bytes(path)?, false)
+    ValidatedBackup::new(parse_snapshot(&read_bytes(path)?)?, false)
 }
 
 pub(crate) fn checked_file_size(size: u64) -> Result<usize, String> {
@@ -122,14 +167,17 @@ fn read_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
     read_file_bytes(&mut file, size, read_io_error)
 }
 
-fn decode_scoped(bytes: &[u8], group: bool) -> Result<ValidatedBackup, String> {
-    let snapshot = serde_json::from_slice(json_body(bytes)?)
-        .map_err(|_| ErrorCode::CorruptFile.notice().to_string())?;
-    ValidatedBackup::new(snapshot, group)
+pub(crate) fn decode_scoped(bytes: &[u8], group: bool) -> Result<ValidatedBackup, String> {
+    ValidatedBackup::new(parse_snapshot(bytes)?, group)
 }
 
-#[derive(Deserialize)]
-struct FieldText<'a>(#[serde(borrow)] Cow<'a, str>);
+fn parse_snapshot(bytes: &[u8]) -> Result<VaultSnapshot, String> {
+    parse_body(json_body(bytes)?, ErrorCode::CorruptFile)
+}
+
+fn parse_body(body: &[u8], invalid: ErrorCode) -> Result<VaultSnapshot, String> {
+    serde_json::from_slice(body).map_err(|_| invalid.notice().to_string())
+}
 
 fn json_body(bytes: &[u8]) -> Result<&[u8], String> {
     checked_file_size(bytes.len() as u64)?;
@@ -139,140 +187,18 @@ fn json_body(bytes: &[u8]) -> Result<&[u8], String> {
     Ok(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))
 }
 
-/// Read back the file written by our encoder, comparing each decoded row with
-/// the already validated candidate while retaining only one row at a time.
-pub(crate) fn verify_written(
-    bytes: &[u8],
-    candidate: &VaultSnapshot,
-    revision: u64,
-) -> Result<(), String> {
-    let failure = || ErrorCode::WriteFailed.notice().to_string();
-    let mut parser = serde_json::Deserializer::from_slice(json_body(bytes)?);
-    parser
-        .deserialize_map(WrittenVault {
-            candidate,
-            revision,
-        })
-        .and_then(|_| parser.end())
-        .map_err(|_| failure())
-}
-
-struct WrittenVault<'a> {
-    candidate: &'a VaultSnapshot,
-    revision: u64,
-}
-
-impl<'de> Visitor<'de> for WrittenVault<'_> {
-    type Value = ();
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("the saved full vault")
+/// Compare the entire readback with the draft at its newly assigned revision.
+pub(crate) fn verify_written(bytes: &[u8], expected: &VaultSnapshot) -> Result<(), String> {
+    let body = json_body(bytes)?;
+    // Serde also accepts positional arrays for structs. Our writer emits an object.
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err(ErrorCode::WriteFailed.notice().to_string());
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let expected = self.candidate;
-        let mut seen = [false; 7];
-        while let Some(key) = map.next_key::<&str>()? {
-            let (field, matches) = match key {
-                "schema_version" => (0, map.next_value::<u32>()? == expected.schema_version),
-                "scope" => (1, map.next_value::<&str>()? == expected.scope),
-                "vault_id" => (2, map.next_value::<Uuid>()? == expected.vault_id),
-                "revision" => (3, map.next_value::<u64>()? == self.revision),
-                "groups" => (
-                    4,
-                    map.next_value_seed(MatchingRows(expected.groups.iter()))?,
-                ),
-                "authenticators" => (
-                    5,
-                    map.next_value_seed(MatchingRows(
-                        expected.authenticators.iter().map(|record| &**record),
-                    ))?,
-                ),
-                "service_time_sync" => (
-                    6,
-                    map.next_value::<ServiceTimeSync>()? == expected.service_time_sync,
-                ),
-                _ => return Err(de::Error::custom("unexpected saved field")),
-            };
-            if seen[field] || !matches {
-                return Err(de::Error::custom("saved field differs"));
-            }
-            seen[field] = true;
-        }
-        if seen.contains(&false) {
-            return Err(de::Error::custom("missing saved field"));
-        }
-        Ok(())
+    let saved = parse_body(body, ErrorCode::WriteFailed)?;
+    if saved != *expected {
+        return Err(ErrorCode::WriteFailed.notice().to_string());
     }
-}
-
-struct MatchingRows<I>(I);
-
-// The normal row types borrow unescaped text directly from the readback buffer.
-
-trait WrittenRow {
-    fn matches_next<'de, A: SeqAccess<'de>>(&self, seq: &mut A) -> Result<bool, A::Error>;
-}
-
-impl WrittenRow for Group {
-    fn matches_next<'de, A: SeqAccess<'de>>(&self, seq: &mut A) -> Result<bool, A::Error> {
-        Ok(seq
-            .next_element::<GroupFields<FieldText>>()?
-            .is_some_and(|row| {
-                row.id == self.id
-                    && row.name.0 == self.name
-                    && row.sort_order == self.sort_order
-                    && row.is_ungrouped == self.is_ungrouped
-            }))
-    }
-}
-
-impl WrittenRow for AuthenticatorRecord {
-    fn matches_next<'de, A: SeqAccess<'de>>(&self, seq: &mut A) -> Result<bool, A::Error> {
-        Ok(seq
-            .next_element::<AuthenticatorFields<FieldText>>()?
-            .is_some_and(|row| {
-                row.id == self.id
-                    && row.group_id == self.group_id
-                    && row.sort_order == self.sort_order
-                    && row.name.0 == self.name
-                    && row.description.0 == self.description
-                    && row.secret == self.secret
-                    && row.serial.as_ref().map(|text| text.0.as_ref()) == self.serial.as_deref()
-                    && row.restore_code.as_ref().map(|text| text.0.as_ref())
-                        == self.restore_code.as_deref()
-                    && row.digits == self.digits
-                    && row.algorithm.0 == self.algorithm
-                    && row.period_secs == self.period_secs
-            }))
-    }
-}
-
-impl<'de, I> DeserializeSeed<'de> for MatchingRows<I>
-where
-    Self: Visitor<'de, Value = bool>,
-{
-    type Value = bool;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-impl<'a, 'de, T, I> Visitor<'de> for MatchingRows<I>
-where
-    T: 'a + WrittenRow,
-    I: Iterator<Item = &'a T>,
-{
-    type Value = bool;
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("the saved rows in order")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-        for expected in self.0 {
-            if !expected.matches_next(&mut seq)? {
-                return Ok(false);
-            }
-        }
-        Ok(seq.next_element::<de::IgnoredAny>()?.is_none())
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -285,7 +211,8 @@ pub(crate) fn read(path: &Path) -> Result<(VaultSnapshot, [u8; 32]), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bnauth_core::{Group, TimeSyncRecord, Uuid, parse_manual, prepare_import};
+    use crate::common::sample;
+    use bnauth_core::{Group, GroupMembership, TimeSyncRecord, Uuid, parse_manual, prepare_import};
 
     fn full_snapshot() -> VaultSnapshot {
         const NOW: i64 = 1_800_000_000_000;
@@ -297,32 +224,33 @@ mod tests {
             sort_order: 1,
             is_ungrouped: false,
         });
-        // Public RFC 6238 test seed; this fixture never contains account credentials.
-        let material = parse_manual(
-            "3132333435363738393031323334353637383930",
-            "US-1234-5678-9012",
-            "AB12CD34EF",
-        )
-        .unwrap();
-        vault = prepare_import(
+        vault = sample(
             &vault,
+            1,
             "人工驗證器",
             "  中文 / Кириллица / 한글\n註記\t  ",
-            group,
-            material,
+            ("US-1234-5678-9012", "AB12CD34EF"),
+        )
+        .candidate(&vault)
+        .unwrap();
+        vault.revision = 7;
+        vault.authenticators[0].alias = "小羽車-A1".into();
+        let shared = vault.authenticators[0].id;
+        vault.group_memberships.push(GroupMembership {
+            group_id: vault.groups[0].id,
+            authenticator_id: shared,
+            sort_order: 0,
+        });
+        vault = prepare_import(
+            &vault,
+            "純密鑰紀錄",
+            "",
+            vault.groups[0].id,
+            parse_manual("000102030405060708090a0b0c0d0e0f10111213", "", "").unwrap(),
         )
         .unwrap()
         .candidate(&vault)
         .unwrap();
-        vault.revision = 7;
-        let entry = &mut vault.authenticators[0];
-        let mut copy = entry.clone();
-        copy.id = Uuid::new_v4();
-        copy.group_id = vault.groups[0].id;
-        copy.name = "純密鑰紀錄".into();
-        copy.serial = None;
-        copy.restore_code = None;
-        vault.authenticators.push(copy);
         let sync = TimeSyncRecord {
             source: bnauth_core::TIME_SOURCE.into(),
             server_time_ms: NOW + 42,
@@ -340,7 +268,7 @@ mod tests {
         let vault = full_snapshot();
         let bytes = encode(&vault).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
-        assert!(text.starts_with("{\n  \"schema_version\": 1,"));
+        assert!(text.starts_with("{\n  \"schema_version\": 2,"));
         assert!(text.ends_with("}\n"));
         assert!(text.contains("人工驗證器"));
         assert!(text.contains("預設"));
@@ -350,8 +278,24 @@ mod tests {
             vault
         );
         assert_eq!(decode(&bytes).unwrap(), vault);
-        verify_written(&bytes, &vault, vault.revision).unwrap();
-        assert!(verify_written(&bytes, &vault, vault.revision + 1).is_err());
+        verify_written(&bytes, &vault).unwrap();
+        let mut next = vault.clone();
+        next.revision += 1;
+        assert!(verify_written(&bytes, &next).is_err());
+        let mut different = vault.clone();
+        different.authenticators[0].alias.clear();
+        assert!(verify_written(&bytes, &different).is_err());
+        let mut reordered = vault.clone();
+        reordered.group_memberships[1].sort_order = 1;
+        reordered.group_memberships[2].sort_order = 0;
+        reordered.validate().unwrap();
+        assert!(verify_written(&bytes, &reordered).is_err());
+        let mut unlinked = vault.clone();
+        unlinked.group_memberships.swap_remove(1);
+        unlinked.group_memberships[1].sort_order = 0;
+        unlinked.validate().unwrap();
+        assert!(verify_written(&bytes, &unlinked).is_err());
+        assert!(verify_written(&encode(&unlinked).unwrap(), &vault).is_err());
     }
 
     #[test]
@@ -367,7 +311,7 @@ mod tests {
         let mut expected = vault.clone();
         expected.authenticators[0].name = "文字編輯器改名".into();
         assert_eq!(decode(edited.as_bytes()).unwrap(), expected);
-        assert!(verify_written(edited.as_bytes(), &vault, vault.revision).is_err());
+        assert!(verify_written(edited.as_bytes(), &vault).is_err());
         assert_eq!(
             bnauth_core::totp(&expected.authenticators[0].secret, 59_000).unwrap(),
             "94287082"
@@ -381,45 +325,39 @@ mod tests {
         assert!(encode(&partial).is_err());
         let vault = full_snapshot();
         let json = serde_json::to_string(&vault).unwrap();
-        assert_eq!(
-            decode_group(json.as_bytes()).unwrap_err(),
-            ErrorCode::FullBackupSelected.notice().to_string()
-        );
         // The scope can appear after the records in JSON saved by a text editor.
         let reordered = json.replacen("\"scope\":\"full\",", "", 1);
         let reordered = format!("{},\"scope\":\"full\"}}", &reordered[..reordered.len() - 1]);
         assert_eq!(decode(reordered.as_bytes()).unwrap(), vault);
-        assert_eq!(
-            decode_group(reordered.as_bytes()).unwrap_err(),
-            ErrorCode::FullBackupSelected.notice().to_string()
-        );
-        let duplicate = json.replacen('{', "{\"schema_version\":1,", 1);
-        let nested_duplicate = json.replacen(
-            "\"name\":\"人工驗證器\"",
-            "\"name\":\"重複\",\"name\":\"人工驗證器\"",
-            1,
-        );
-        let unknown = json.replacen('{', "{\"unrecognized\":true,", 1);
-        let unknown_entry = json.replacen("\"digits\":8", "\"unrecognized\":true,\"digits\":8", 1);
-        let schema = json.replace("\"schema_version\":1", "\"schema_version\":2");
-        let scope = json.replace("\"scope\":\"full\"", "\"scope\":\"group\"");
-        let truncated = json[..json.len() - 1].to_owned();
-        let trailing = json.clone() + " false";
-        let excessive = format!("[{}]", vec!["0"; 1001].join(","));
+        for body in [&json, &reordered] {
+            assert_eq!(
+                decode_group(body.as_bytes()).unwrap_err(),
+                ErrorCode::FullBackupSelected.notice().to_string()
+            );
+        }
         for body in [
-            duplicate,
-            nested_duplicate,
-            unknown,
-            unknown_entry,
-            schema,
-            scope,
-            truncated,
-            trailing,
-            excessive,
+            json.replacen('{', "{\"schema_version\":2,", 1),
+            json.replacen(
+                "\"name\":\"人工驗證器\"",
+                "\"name\":\"重複\",\"name\":\"人工驗證器\"",
+                1,
+            ),
+            json.replacen('{', "{\"unrecognized\":true,", 1),
+            json.replacen("\"digits\":8", "\"unrecognized\":true,\"digits\":8", 1),
+            json.replace(&vault.authenticators[0].secret.hex(), &"z".repeat(40)),
+            json.replace("\"schema_version\":2", "\"schema_version\":1"),
+            json.replacen('{', "{\"created_at_ms\":123,", 1),
+            json.replacen("\"digits\":8", "\"source\":\"old\",\"digits\":8", 1),
+            json.replace("\"scope\":\"full\"", "\"scope\":\"group\""),
+            json[..json.len() - 1].to_owned(),
+            json.clone() + " false",
             "[".repeat(34) + &"]".repeat(34),
         ] {
-            assert!(decode(body.as_bytes()).is_err());
-            assert!(verify_written(body.as_bytes(), &vault, vault.revision).is_err());
+            assert_eq!(
+                decode(body.as_bytes()).unwrap_err(),
+                ErrorCode::CorruptFile.notice().to_string()
+            );
+            assert!(verify_written(body.as_bytes(), &vault).is_err());
         }
         assert!(decode(&[0xff, 0xfe]).is_err());
         assert_eq!(
@@ -431,32 +369,25 @@ mod tests {
 
     #[test]
     fn json_file_size_limit_is_enforced() {
-        let vault = VaultSnapshot::new_empty();
-        let mut body = serde_json::to_vec(&vault).unwrap();
-        body.resize(MAX_FILE, b' ');
-        assert_eq!(decode(&body).unwrap(), vault);
-        body.push(b' ');
+        assert_eq!(checked_file_size(32 * 1024 * 1024).unwrap(), MAX_FILE);
         assert_eq!(
-            decode(&body).unwrap_err(),
+            checked_file_size(32 * 1024 * 1024 + 1).unwrap_err(),
             "E15：檔案過大\n超過 32 MiB 上限。"
         );
     }
 
     #[test]
-    fn writer_size_and_parser_depth_limits_are_enforced() {
-        let mut writer = LimitedWriter::default();
-        writer.write_all(&vec![b' '; MAX_FILE]).unwrap();
-        assert_eq!(writer.bytes.len(), MAX_FILE);
+    fn writer_size_limit_is_enforced_in_counting_mode() {
+        let vault = full_snapshot();
+        let size = encode(&vault).unwrap().len();
+        let remaining = |bytes| LimitedWriter {
+            output: None,
+            size: MAX_FILE - bytes,
+        };
+        assert_eq!(write_native(&vault, remaining(size)).unwrap(), MAX_FILE);
         assert_eq!(
-            writer.write_all(b"x").unwrap_err().kind(),
-            io::ErrorKind::FileTooLarge
+            write_native(&vault, remaining(size - 1)).unwrap_err(),
+            ErrorCode::FileTooLarge.notice().to_string()
         );
-        assert_eq!(writer.bytes.len(), MAX_FILE);
-        let vault = serde_json::to_string(&VaultSnapshot::new_empty()).unwrap();
-        for (depth, expected) in [(31, true), (32, false)] {
-            let value = "[".repeat(depth) + "0" + &"]".repeat(depth);
-            let json = vault.replacen('{', &format!("{{\"created_at_ms\":{value},"), 1);
-            assert_eq!(decode(json.as_bytes()).is_ok(), expected);
-        }
     }
 }

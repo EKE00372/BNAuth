@@ -1,4 +1,6 @@
+use super::group_ui_tests::{test_app, test_context, text_points};
 use super::*;
+use crate::test_support::{click_events, key_event, wheel_events};
 
 struct TabUi {
     app: BnAuthApp,
@@ -11,39 +13,16 @@ struct TabUi {
 
 impl TabUi {
     fn new(width: f32, group_count: usize) -> Self {
-        let ctx = egui::Context::default();
-        let mut fonts = egui::FontDefinitions::empty();
-        fonts.font_data.insert(
-            "Nowar".into(),
-            egui::FontData::from_static(include_bytes!("../assets/fonts/NowarSansTW-Regular.ttf"))
-                .into(),
-        );
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.insert(family, vec!["Nowar".into()]);
-        }
-        ctx.set_fonts(fonts);
-        let mut style = egui::Style::default();
-        style.animation_time = 0.0;
-        style.scroll_animation = egui::style::ScrollAnimation::none();
-        style.spacing.button_padding = Vec2::new(10.0, 7.0);
-        style.spacing.item_spacing = Vec2::new(6.0, 6.0);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, FontId::proportional(14.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, FontId::proportional(13.0));
-        ctx.set_global_style(style);
+        let ctx = test_context();
+        ctx.global_style_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
         let mut model = VaultModel::test_fixture();
         if group_count < model.groups.len() {
-            model.groups.truncate(group_count);
-            let removed: Vec<_> = model
-                .entries
-                .iter()
-                .filter(|entry| model.group_name(entry.group_id).is_none())
-                .map(|entry| entry.id)
-                .collect();
-            model.delete_entries(&removed);
+            while model.groups.len() > group_count {
+                let group = model.groups.last().unwrap().id;
+                let removed = model.filtered(group, "", false);
+                model.delete_entries(&removed);
+                model.delete_group(group).unwrap();
+            }
         } else {
             while model.groups.len() < group_count {
                 model
@@ -51,31 +30,13 @@ impl TabUi {
                     .unwrap();
             }
         }
+        let mut vault = model.snapshot();
         if group_count > 1 {
-            model
-                .rename_group(1, &"這是很長的分組名稱".repeat(9))
-                .unwrap();
+            vault.groups[1].name = "魔獸世界台服正式服公會團".into();
         }
-        let runtime = crate::test_support::runtime(model.snapshot(), 1_700_000_000_000);
+        let model = VaultModel::from_snapshot(&vault);
         let mut ui = Self {
-            app: BnAuthApp {
-                window_chrome: crate::window_chrome::WindowChrome::default(),
-                model,
-                group: 0,
-                query: String::new(),
-                selected: RowSelection::default(),
-                dialog: None,
-                notifications: crate::notifications::Notifications::default(),
-                runtime,
-                otp_cache: crate::otp_cache::OtpCache::default(),
-                projection: EntryProjection::default(),
-                drag_origin: None,
-                dragging: None,
-                drop: None,
-                tab_reveal: Some(0),
-                tab_scroll: None,
-                tab_labels: TabLabels::default(),
-            },
+            app: test_app(model, 1_700_000_000_000),
             ctx,
             width,
             time: 0.0,
@@ -91,7 +52,7 @@ impl TabUi {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
-                Vec2::new(self.width, 860.0),
+                Vec2::new(self.width, 572.0),
             )),
             time: Some(self.time),
             events,
@@ -119,34 +80,12 @@ impl TabUi {
     }
 
     fn point(&self, label: &str) -> Option<Pos2> {
-        fn visit(shape: &egui::Shape, clip: Rect, label: &str) -> Option<Pos2> {
-            match shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    let center = text.pos + text.galley.rect.center().to_vec2();
-                    clip.contains(center).then_some(center)
-                }
-                egui::Shape::Vec(shapes) => {
-                    shapes.iter().find_map(|shape| visit(shape, clip, label))
-                }
-                _ => None,
-            }
-        }
-        self.shapes
-            .iter()
-            .find_map(|shape| visit(&shape.shape, shape.clip_rect, label))
+        text_points(&self.shapes, label).into_iter().next()
     }
 
     fn click(&mut self, point: Pos2) {
         for pressed in [true, false] {
-            self.frame(vec![
-                egui::Event::PointerMoved(point),
-                egui::Event::PointerButton {
-                    pos: point,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
+            self.frame(click_events(point, egui::PointerButton::Primary, pressed));
         }
         self.settle(3);
     }
@@ -155,30 +94,51 @@ impl TabUi {
         for pressed in [true, false] {
             self.frame(vec![
                 egui::Event::ModifiersChanged(modifiers),
-                egui::Event::Key {
-                    key,
-                    physical_key: Some(key),
-                    pressed,
-                    repeat: false,
-                    modifiers,
-                },
+                key_event(key, pressed, modifiers),
             ]);
         }
         self.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
     }
 
+    fn focus_tab(&mut self, point: Pos2) -> egui::Id {
+        (0..16)
+            .find_map(|_| {
+                self.key(egui::Key::Tab, egui::Modifiers::NONE);
+                let id = self.ctx.memory(|memory| memory.focused())?;
+                self.ctx
+                    .read_response(id)?
+                    .rect
+                    .contains(point)
+                    .then_some(id)
+            })
+            .expect("tab must be reachable by keyboard")
+    }
+
+    fn context_menu(&mut self, group: &str, keyboard: Option<egui::Key>) {
+        let point = self.point(group).unwrap();
+        if let Some(key) = keyboard {
+            let tab = self.focus_tab(point);
+            self.key(
+                key,
+                if key == egui::Key::F10 {
+                    egui::Modifiers::SHIFT
+                } else {
+                    egui::Modifiers::NONE
+                },
+            );
+            assert!(self.ctx.read_response(tab).unwrap().context_menu_opened());
+        } else {
+            for pressed in [true, false] {
+                self.frame(click_events(point, egui::PointerButton::Secondary, pressed));
+            }
+        }
+        self.settle(3);
+        assert!(self.point("管理分組").is_some());
+    }
+
     fn wheel(&mut self, vertical_delta: f32) {
         let point = Pos2::new(60.0, self.header_rect.center().y);
-        self.frame(vec![
-            egui::Event::PointerMoved(point),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: Vec2::new(0.0, vertical_delta),
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Wheel,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ]);
+        self.frame(wheel_events(point, vertical_delta));
         self.settle(8);
     }
 }
@@ -186,25 +146,12 @@ impl TabUi {
 #[test]
 fn tab_context_menu_supports_pointer_and_keyboard_without_changing_selection() {
     let mut ui = TabUi::new(600.0, 5);
-    let selected = ui.app.model.entries[0].id;
+    let selected = ui.app.model.entries[0].record.id;
     ui.app.selected.insert(selected);
-    ui.app.query = "保留搜尋".into();
+    ui.app.query = "星港".into();
     let before = ui.app.runtime.app.current.clone();
     for group in ["待整理", "遊戲帳號"] {
-        let point = ui.point(group).unwrap();
-        for pressed in [true, false] {
-            ui.frame(vec![
-                egui::Event::PointerMoved(point),
-                egui::Event::PointerButton {
-                    pos: point,
-                    button: egui::PointerButton::Secondary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
-        }
-        ui.settle(3);
-        assert!(ui.point("管理分組").is_some());
+        ui.context_menu(group, None);
         ui.click(ui.point("匯出此分組").unwrap());
         if group == "待整理" {
             assert!(ui.app.dialog.is_none());
@@ -215,26 +162,20 @@ fn tab_context_menu_supports_pointer_and_keyboard_without_changing_selection() {
         panic!("Expected group export preview")
     };
     assert_eq!(form.format(), bnauth_adapters::export_file::Format::Group);
-    assert_eq!(form.name(), "遊戲帳號");
-    assert_eq!(ui.app.group, 0);
-    assert_eq!(ui.app.query, "保留搜尋");
-    assert_eq!(*ui.app.selected, BTreeSet::from([selected]));
+    assert_eq!(form.name(&ui.app.model), "遊戲帳號");
+    assert_eq!(ui.app.group, ui.app.model.default_group());
+    assert_eq!(ui.app.query, "星港");
+    assert_eq!(ui.app.selected, BTreeSet::from([selected]));
     assert_eq!(ui.app.runtime.app.current, before);
     assert!(ui.app.runtime.export_job.is_none());
-    assert!(ui.app.runtime.sync_rx.is_none());
+    assert_eq!(ui.app.runtime.sync_requests, 0);
 
     let mut ui = TabUi::new(600.0, 5);
-    let selected = ui.app.model.entries[0].id;
+    let selected = ui.app.model.entries[0].record.id;
     ui.app.selected.insert(selected);
-    ui.app.query = "保留搜尋".into();
+    ui.app.query = "  ".into();
     let point = ui.point("遊戲帳號").unwrap();
-    let tab = (0..16)
-        .find_map(|_| {
-            ui.key(egui::Key::Tab, egui::Modifiers::NONE);
-            let id = ui.ctx.memory(|memory| memory.focused())?;
-            ui.ctx.read_response(id)?.rect.contains(point).then_some(id)
-        })
-        .expect("遊戲帳號 must be reachable by Tab");
+    let tab = ui.focus_tab(point);
 
     ui.key(egui::Key::F10, egui::Modifiers::SHIFT);
     assert!(ui.ctx.read_response(tab).unwrap().context_menu_opened());
@@ -247,15 +188,49 @@ fn tab_context_menu_supports_pointer_and_keyboard_without_changing_selection() {
     assert!(ui.point("管理分組").is_some());
     ui.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert!(matches!(ui.app.dialog, Some(Dialog::Groups { .. })));
-    assert_eq!(ui.app.group, 0);
-    assert_eq!(ui.app.query, "保留搜尋");
-    assert_eq!(*ui.app.selected, BTreeSet::from([selected]));
+    assert_eq!(ui.app.group, ui.app.model.default_group());
+    assert_eq!(ui.app.query, "  ");
+    assert_eq!(ui.app.selected, BTreeSet::from([selected]));
 }
 
 #[test]
-fn long_names_and_twenty_groups_keep_the_header_inside_narrow_windows() {
-    for width in [320.0, 400.0] {
-        let mut ui = TabUi::new(width, 20);
+fn search_disables_group_management_from_the_pointer_and_keyboard_until_cleared() {
+    for keyboard in [None, Some(egui::Key::F10), Some(egui::Key::Menu)] {
+        for (query, has_results) in [(" 星港 ", true), ("查無資料", false)] {
+            let mut ui = TabUi::new(400.0, 35);
+            if !has_results {
+                ui.app.switch_group(ui.app.model.groups[1].id);
+            }
+            ui.app.query = query.into();
+            ui.settle(2);
+            assert_eq!(!ui.app.visible_ids().is_empty(), has_results);
+            ui.context_menu("預設", keyboard);
+            if keyboard.is_some() {
+                let focused = ui.ctx.memory(|memory| memory.focused()).unwrap();
+                let export = ui.point("匯出此分組").unwrap();
+                assert!(ui.ctx.read_response(focused).unwrap().rect.contains(export));
+            }
+            ui.click(ui.point("管理分組").unwrap());
+            assert!(ui.app.dialog.is_none());
+            ui.key(egui::Key::Escape, egui::Modifiers::NONE);
+            ui.click(ui.point("×").unwrap());
+            assert!(ui.app.query.is_empty());
+            ui.context_menu("預設", keyboard);
+            ui.click(ui.point("管理分組").unwrap());
+            assert!(matches!(ui.app.dialog, Some(Dialog::Groups { .. })));
+        }
+        let mut ui = TabUi::new(400.0, 35);
+        ui.app.runtime.app.repository_state.read_only = true;
+        ui.context_menu("預設", keyboard);
+        ui.click(ui.point("管理分組").unwrap());
+        assert!(ui.app.dialog.is_none());
+    }
+}
+
+#[test]
+fn long_names_and_many_groups_keep_the_header_inside_narrow_windows() {
+    for width in [320.0, crate::runtime::MIN_WINDOW_WIDTH as f32] {
+        let mut ui = TabUi::new(width, 35);
         assert!(
             ui.header_rect.right() <= width + 0.5,
             "{:?}",
@@ -279,36 +254,40 @@ fn arrows_reveal_the_last_tab_and_allow_switching_to_it() {
         }
         ui.click(ui.point("→").expect("Overflow must show a right arrow"));
     }
-    assert_eq!(ui.app.group, 0, "Scrolling alone must not switch groups");
+    assert_eq!(
+        ui.app.group,
+        ui.app.model.default_group(),
+        "Scrolling alone must not switch groups"
+    );
     ui.click(
         ui.point("測試19")
             .expect("The last group must be reachable"),
     );
-    assert_eq!(ui.app.group, 19);
+    assert_eq!(ui.app.group, ui.app.model.groups[19].id);
     assert!(ui.point("總共 29 個，本組 0 個").is_some());
 }
 
 #[test]
 fn vertical_wheel_over_tabs_scrolls_horizontally() {
-    let mut ui = TabUi::new(400.0, 20);
-    assert!(ui.point("測試19").is_none());
+    let mut ui = TabUi::new(400.0, 35);
+    assert!(ui.point("測試34").is_none());
     for _ in 0..15 {
-        if ui.point("測試19").is_some() {
+        if ui.point("測試34").is_some() {
             break;
         }
         ui.wheel(-400.0);
     }
     assert!(
-        ui.point("測試19").is_some(),
+        ui.point("測試34").is_some(),
         "Vertical wheel must reach the last group"
     );
-    assert_eq!(ui.app.group, 0);
+    assert_eq!(ui.app.group, ui.app.model.default_group());
 }
 
 #[test]
 fn selecting_a_hidden_group_reveals_it_without_overriding_later_user_scroll() {
     let mut ui = TabUi::new(320.0, 20);
-    ui.app.switch_group(19);
+    ui.app.switch_group(ui.app.model.groups[19].id);
     ui.settle(5);
     assert!(ui.point("測試19").is_some());
     for _ in 0..15 {
@@ -318,7 +297,7 @@ fn selecting_a_hidden_group_reveals_it_without_overriding_later_user_scroll() {
         ui.wheel(400.0);
     }
     ui.settle(12);
-    assert_eq!(ui.app.group, 19);
+    assert_eq!(ui.app.group, ui.app.model.groups[19].id);
     assert!(ui.point("總共 29 個，本組 0 個").is_some());
     assert!(
         ui.point("預設").is_some(),
@@ -335,12 +314,12 @@ fn arrows_disappear_when_all_tabs_fit() {
     assert!(ui.point("→").is_none());
     ui.wheel(-400.0);
     assert!(ui.point("預設").is_some());
-    assert_eq!(ui.app.group, 0);
+    assert_eq!(ui.app.group, ui.app.model.default_group());
 }
 
 #[test]
 fn tab_labels_align_with_controls_below_search() {
-    for width in [320.0, 400.0] {
+    for width in [320.0, crate::runtime::MIN_WINDOW_WIDTH as f32] {
         let mut ui = TabUi::new(width, 20);
         assert!(ui.point("8").is_none(), "Tabs must not show counts");
         assert!(ui.point("12").is_none(), "Tabs must not show counts");
@@ -372,16 +351,13 @@ fn tab_labels_align_with_controls_below_search() {
         }
         assert_eq!(underlines, 1);
 
-        let cached = ui.app.tab_labels.labels[2].1.galley.clone();
-        let entry = ui.app.model.entries[0].id;
-        ui.app.model.update_entry(entry, "新名稱", "").unwrap();
+        let before = ui.point("遊戲帳號").unwrap();
+        let group = ui.app.model.groups[2].id;
+        ui.app.model.move_group(group, -1).unwrap();
         ui.settle(1);
-        assert!(Arc::ptr_eq(&cached, &ui.app.tab_labels.labels[2].1.galley));
-        ui.app.model.move_group(2, -1).unwrap();
+        assert!(ui.point("遊戲帳號").unwrap().x < before.x);
+        ui.app.model.rename_group(group, "已改組名").unwrap();
         ui.settle(1);
-        assert!(Arc::ptr_eq(&cached, &ui.app.tab_labels.labels[1].1.galley));
-        ui.app.model.rename_group(2, "已改組名").unwrap();
-        ui.settle(1);
-        assert_eq!(ui.app.tab_labels.labels[1].1.galley.text(), "已改組名");
+        assert!(ui.point("已改組名").is_some());
     }
 }

@@ -1,5 +1,4 @@
 use super::*;
-use crate::runtime::SYNCING_NOTICE;
 use bnauth_core::clock::{ClockObservation, RuntimeClock};
 
 impl BnAuthApp {
@@ -19,13 +18,12 @@ impl BnAuthApp {
     /// Call after queuing the reload, so a rejected reload preserves pending work.
     pub(super) fn cancel_clock_work(&mut self) {
         if self.runtime.sync_manual {
-            self.notifications.clear_status_if(SYNCING_NOTICE);
+            self.notifications.clear_sync();
         }
         let runtime = &mut self.runtime;
         runtime.clear_pending_clock_save();
         runtime.sync_rx = None;
         runtime.sync_manual = false;
-        runtime.pending_clock_merge = false;
         runtime.clock_notices = crate::runtime::ClockStatusNotices::default();
     }
 
@@ -79,17 +77,10 @@ impl BnAuthApp {
     pub(super) fn save_shared_clock_if_ready(&mut self) {
         let runtime = &mut self.runtime;
         if runtime.app.phase != bnauth_app::Phase::Ready
-            || runtime.app.saving
-            || runtime.app.cleaning
-            || runtime.app.has_pending()
-            || runtime.app.warning.is_some()
+            || runtime.app.shows_save_status()
             || !runtime.app.repository_state.allows_writes()
             || runtime.file_job_in_progress()
-            || if runtime.close_requested {
-                runtime.recovery.in_progress() || runtime.create_bind.in_progress()
-            } else {
-                self.dialog.is_some()
-            }
+            || (self.dialog.is_some() && !runtime.close_requested)
         {
             return;
         }
@@ -99,15 +90,15 @@ impl BnAuthApp {
         ) else {
             return;
         };
-        if current.service_time_sync.battlenet.as_ref() == Some(record) {
+        if runtime.pending_clock_is_current() {
             runtime.clear_pending_clock_save();
             return;
         }
         let candidate = current.with_battlenet_clock(Some(record.clone()));
-        match runtime.app.commit_edit(false, || candidate) {
+        match runtime.app.commit(|| candidate) {
             Ok(()) => {
-                runtime.clock_save_inflight = Some(record.clone());
-                runtime.clock_save_manual = runtime.pending_clock_manual;
+                runtime.pending_save = Some(PendingSave::Clock);
+                runtime.track_save_clock(Some(record.clone()));
             }
             Err(error) => {
                 runtime.app.error = Some(error.clone());
@@ -119,9 +110,7 @@ impl BnAuthApp {
     }
 
     pub(super) fn discard_unsaved_changes(&mut self) {
-        let clock_write = !self.runtime.pending_full_restore
-            && !self.runtime.pending_clock_merge
-            && self.runtime.clock_save_inflight.is_some();
+        let clock_write = matches!(self.runtime.pending_save, Some(PendingSave::Clock));
         if !clock_write {
             self.observe_shared_clock(ClockObservation::now());
         }
@@ -129,18 +118,11 @@ impl BnAuthApp {
         if self.runtime.app.has_pending() {
             return;
         }
-        self.runtime.pending_import = None;
-        self.runtime.pending_groups = None;
-        self.runtime.pending_full_restore = false;
-        if std::mem::take(&mut self.runtime.pending_clock_merge) {
-            self.runtime.clock_save_inflight = None;
-            self.runtime.clock_save_manual = false;
-        }
-        if let Some(edit) = self.runtime.pending_list_edit.take() {
-            self.rollback_list_edit(edit);
-        }
+        self.runtime.pending_save = None;
         if clock_write {
             self.load_shared_clock();
+        } else {
+            self.runtime.track_save_clock(None);
         }
     }
 }

@@ -1,28 +1,26 @@
 use super::*;
-use bnauth_core::{VaultSnapshot, parse_manual, prepare_import};
+use crate::common::{CODES, sample};
+use bnauth_core::{MAX_ENTRY_CHARS, VaultSnapshot};
 
 fn record() -> Authenticator {
-    let vault = VaultSnapshot::new_empty();
-    prepare_import(
-        &vault,
+    sample(
+        &VaultSnapshot::new_empty(),
+        0,
         " 繁體 & <title> \"' 😀 ",
         "備註\r\n第二行\t<&>\"' -- ]]> ",
-        vault.groups[0].id,
-        parse_manual(
-            "3132333435363738393031323334353637383930",
-            "US-1234-5678-9012",
-            "AbCd123456",
-        )
-        .unwrap(),
+        CODES,
     )
-    .unwrap()
     .record()
 }
 
 #[test]
 fn exports_original_secretdata_and_separate_escaped_metadata_without_deriving_restore_code() {
-    let record = record();
+    let mut record = record();
+    record.alias = "不匯出的別名-A".into();
     let xml = encode(&record, Some(-1234)).unwrap();
+    assert!(!xml.contains(&record.alias));
+    assert!(!xml.contains("alias"));
+    assert!(!xml.contains("group"));
     let packed = format!(
         "3132333435363738393031323334353637383930{}",
         b"US-1234-5678-9012"
@@ -74,11 +72,14 @@ fn local_clock_compatibility_preserves_missing_fields_and_measured_offsets() {
 fn preserves_whitespace_and_maximum_stored_note_instead_of_display_truncation() {
     let mut record = record();
     record.name = "  原始標題\r\n  ".into();
-    record.description = format!(" {}\r\n\t ", "長".repeat((MAX_DESCRIPTION_BYTES - 6) / 3));
+    let text = "長".repeat(MAX_ENTRY_CHARS - 7);
+    record.description = format!("  {text} \r\n\t ");
+    assert_eq!(record.description.chars().count(), MAX_ENTRY_CHARS);
     let xml = encode(&record, None).unwrap();
     assert!(xml.contains("<bnauth:title>  原始標題&#13;&#10;  </bnauth:title>"));
-    assert!(xml.contains(&"長".repeat((MAX_DESCRIPTION_BYTES - 6) / 3)));
-    assert!(xml.contains("&#13;&#10;&#9; </bnauth:note>"));
+    assert!(xml.contains(&format!(
+        "<bnauth:note>  {text} &#13;&#10;&#9; </bnauth:note>"
+    )));
 }
 
 #[test]
@@ -103,6 +104,6 @@ fn filename_defaults_to_title_and_stays_safe_on_windows() {
     assert!(filename.starts_with("_CON.foo"));
     assert!(filename.ends_with(".xml"));
     assert!(!filename.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*', '\r', '\n']));
-    record.name = "😀".repeat(1000);
+    record.name = "😀".repeat(MAX_ENTRY_CHARS);
     assert!(suggested_filename(&record).encode_utf16().count() < 160);
 }

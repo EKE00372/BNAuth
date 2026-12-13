@@ -1,32 +1,14 @@
-use crate::{
-    ImportPreview, MAX_DESCRIPTION_BYTES, MAX_GROUP_ENTRIES, MAX_NAME_BYTES, PreparedImport,
-    RecoveryTarget, Secret, Uuid, VaultSnapshot, bounded, valid_name,
-};
+use crate::{PreparedImport, RecoveryTarget, Secret, Uuid, VaultSnapshot};
+
+const RESTORE_CODE_LEN: usize = 10;
+const DASHED_SERIAL_LEN: usize = 17;
+pub const PACKED_KEY_LEN: usize = 40 + 2 * DASHED_SERIAL_LEN;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManualMaterial {
     pub secret: Secret,
     pub(crate) serial: Option<String>,
     pub(crate) restore_code: Option<String>,
-}
-
-impl VaultSnapshot {
-    /// Return up to five group and record names for the duplicate reminder.
-    pub fn matching_authenticator_names(&self, secret: &Secret) -> Vec<(String, String)> {
-        self.authenticators
-            .iter()
-            .filter(|entry| &entry.secret == secret)
-            .take(5)
-            .map(|entry| {
-                let group = self
-                    .groups
-                    .iter()
-                    .find(|group| group.id == entry.group_id)
-                    .expect("record belongs to an existing group");
-                (group.name.clone(), entry.name.clone())
-            })
-            .collect()
-    }
 }
 
 /// Accept compact AA123456789012 or the exact AA-1234-5678-9012 shape.
@@ -38,7 +20,7 @@ pub fn normalize_serial(text: &str) -> Result<Option<String>, String> {
     if !text.is_ascii() {
         return Err("序號格式應為AA-1234-5678-9012。".into());
     }
-    let mut compact = if text.len() == 17 {
+    let mut compact = if text.len() == DASHED_SERIAL_LEN {
         let bytes = text.as_bytes();
         if bytes[2] != b'-' || bytes[7] != b'-' || bytes[12] != b'-' {
             return Err("序號的分隔符位置無效。".into());
@@ -48,9 +30,9 @@ pub fn normalize_serial(text: &str) -> Result<Option<String>, String> {
             &text[..2],
             &text[3..7],
             &text[8..12],
-            &text[13..17]
+            &text[13..]
         )
-    } else if text.len() == 14 {
+    } else if text.len() == DASHED_SERIAL_LEN - 3 {
         text.to_owned()
     } else {
         return Err("序號格式應為AA-1234-5678-9012。".into());
@@ -70,7 +52,7 @@ fn dashed_serial(serial: &str) -> String {
         &serial[..2],
         &serial[2..6],
         &serial[6..10],
-        &serial[10..14]
+        &serial[10..]
     )
 }
 
@@ -105,29 +87,23 @@ fn material_format_error(field: &str, hint: &str) -> String {
     format!("{field}格式不正確。{hint}")
 }
 
-const MAX_RESTORE_BYTES: usize = 64;
+/// Validate without changing the case of a code in an existing file.
+pub fn validate_restore(code: &str) -> Result<(), String> {
+    if code.len() != RESTORE_CODE_LEN || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(material_format_error(
+            "還原碼",
+            "請輸入 10 位半形英文字母或數字。",
+        ));
+    }
+    Ok(())
+}
 
 pub fn submit_restore_input(code: &mut str, required: bool) -> Result<(), String> {
     if code.is_empty() && !required {
         return Ok(());
     }
-    if code.len() != 10 || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(material_format_error(
-            "還原碼",
-            "請輸入 10 位大寫英文字母或數字。",
-        ));
-    }
+    validate_restore(code)?;
     code.make_ascii_uppercase();
-    Ok(())
-}
-
-pub(crate) fn validate_restore(text: &str) -> Result<(), String> {
-    // This is supplied recovery data, not a value derived or verified against the seed.
-    // Preserve case and contents; the online recovery adapter owns provider validation.
-    valid_name(text, MAX_RESTORE_BYTES, "還原碼")?;
-    if text.chars().any(char::is_control) {
-        return Err("還原碼不可包含控制字元。".into());
-    }
     Ok(())
 }
 
@@ -139,13 +115,13 @@ pub fn parse_manual(input: &str, serial: &str, restore: &str) -> Result<ManualMa
 impl ManualMaterial {
     pub fn from_key(input: &str) -> Result<Self, String> {
         let input = input.trim();
-        if !matches!(input.len(), 40 | 74) || !input.is_char_boundary(40) {
+        if !matches!(input.len(), 40 | PACKED_KEY_LEN) || !input.is_char_boundary(40) {
             return Err(material_format_error("密鑰", ""));
         }
         let secret =
             Secret::from_hex(&input[..40]).map_err(|_| material_format_error("密鑰", ""))?;
-        let embedded = if input.len() == 74 {
-            let mut bytes = [0; 17];
+        let embedded = if input.len() == PACKED_KEY_LEN {
+            let mut bytes = [0; DASHED_SERIAL_LEN];
             for (byte, pair) in bytes
                 .iter_mut()
                 .zip(input.as_bytes()[40..].as_chunks::<2>().0)
@@ -198,51 +174,21 @@ impl ManualMaterial {
     }
 }
 
-pub(crate) fn validate_authenticator_details(name: &str, description: &str) -> Result<(), String> {
-    valid_name(name, MAX_NAME_BYTES, "驗證器名稱")?;
-    bounded(description, MAX_DESCRIPTION_BYTES, "備註")
-}
-
-/// An import destination, optionally carrying the group's count from the current vault.
-#[derive(Clone, Copy)]
-pub struct ImportGroup {
-    pub(crate) id: Uuid,
-    entry_count: Option<usize>,
-}
-
-impl From<Uuid> for ImportGroup {
-    fn from(id: Uuid) -> Self {
-        Self {
-            id,
-            entry_count: None,
+/// Direct callers do not have the desktop's key and alias indexes.
+pub(crate) fn check_recovery(
+    vault: &VaultSnapshot,
+    secret: &Secret,
+    alias: &str,
+) -> Result<(), String> {
+    for existing in vault.authenticators.iter() {
+        if existing.secret == *secret {
+            return Err("此密鑰已存在，無法重複新增。".into());
+        }
+        if !alias.is_empty() && existing.alias == alias {
+            return Err("此別名已被使用。".into());
         }
     }
-}
-
-impl ImportGroup {
-    pub fn with_count(id: Uuid, entry_count: usize) -> Self {
-        Self {
-            id,
-            entry_count: Some(entry_count),
-        }
-    }
-
-    pub(crate) fn append_order(self, vault: &VaultSnapshot) -> Result<u32, String> {
-        if !vault.groups.iter().any(|group| group.id == self.id) {
-            return Err("目標分組已不存在。".into());
-        }
-        let count = self.entry_count.unwrap_or_else(|| {
-            vault
-                .authenticators
-                .iter()
-                .filter(|entry| entry.group_id == self.id)
-                .count()
-        });
-        if count >= MAX_GROUP_ENTRIES {
-            return Err("分組數量已達上限。".into());
-        }
-        Ok(count as u32)
-    }
+    Ok(())
 }
 
 /// Preview one key against the committed vault without creating a stored record.
@@ -251,24 +197,16 @@ pub fn prepare_import<'a>(
     vault: &VaultSnapshot,
     name: &'a str,
     description: &'a str,
-    group: impl Into<ImportGroup>,
+    group: Uuid,
     material: ManualMaterial,
 ) -> Result<PreparedImport<'a>, String> {
     let target = RecoveryTarget {
         name,
         description,
-        group: group.into(),
+        alias: "",
+        group,
     };
-    let preview = ImportPreview::new(
-        vault,
-        target.prepare(vault)?,
-        material.secret,
-        material.serial,
-        material.restore_code.map(zeroize::Zeroizing::new),
-    );
-    Ok(PreparedImport {
-        preview,
-        name,
-        description,
-    })
+    check_recovery(vault, &material.secret, target.alias)?;
+    let preview = target.prepare(vault)?.manual_preview(material);
+    Ok(PreparedImport { preview, target })
 }

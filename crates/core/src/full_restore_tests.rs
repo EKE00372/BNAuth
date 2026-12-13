@@ -1,51 +1,15 @@
 use super::*;
-use crate::{Group, Secret, TIME_SOURCE, TimeSyncRecord, parse_manual, prepare_import};
-
-const T: i64 = 1_800_000_000_000;
+use crate::tests::{add_group, backup_vault};
+use crate::{GroupMembership, Secret};
 
 fn source() -> VaultSnapshot {
-    let mut vault = VaultSnapshot::new_empty();
-    for (index, name) in [" 原分組 二 ", "原分組 一", "空分組"]
-        .into_iter()
-        .enumerate()
-    {
-        vault.groups.push(Group {
-            id: Uuid::new_v4(),
-            name: name.into(),
-            sort_order: index as u32 + 1,
-            is_ungrouped: false,
-        });
+    let mut vault = backup_vault(" 原分組 二 ", " 備註\r\n中文 & <原文>\t ");
+    add_group(&mut vault, "原分組 一");
+    add_group(&mut vault, "空分組");
+    for (index, record) in vault.authenticators.iter_mut().enumerate() {
+        record.alias = format!("分身{index}");
     }
-    let record = prepare_import(
-        &vault,
-        " 完整標題 ",
-        " 備註\r\n中文 & <原文>\t ",
-        vault.groups[1].id,
-        parse_manual(
-            "3132333435363738393031323334353637383930",
-            "US-1234-5678-9012",
-            "AbCd123456",
-        )
-        .unwrap(),
-    )
-    .unwrap()
-    .record();
-    for index in 0..3 {
-        let mut record = record.clone();
-        record.id = Uuid::new_v4();
-        record.sort_order = index;
-        record.name = format!(" 原文標題 {index} ");
-        record.secret = Secret::from_bytes([index as u8; 20]);
-        vault.authenticators.insert(0, record);
-    }
-    vault.revision = 13;
-    vault.service_time_sync.battlenet = Some(TimeSyncRecord {
-        source: TIME_SOURCE.into(),
-        server_time_ms: T,
-        local_wall_ms_at_sample: T - 500,
-        offset_ms: 500,
-        rtt_ms: 20,
-    });
+    vault.authenticators.reverse();
     vault.validate().unwrap();
     vault
 }
@@ -53,19 +17,25 @@ fn source() -> VaultSnapshot {
 #[test]
 fn first_restore_preserves_every_group_record_field_and_original_order_without_mutation() {
     let mut source = source();
-    let mut cross_group_copy = source.authenticators[0].clone();
-    cross_group_copy.id = Uuid::new_v4();
-    cross_group_copy.group_id = source.groups[2].id;
-    cross_group_copy.sort_order = 0;
-    cross_group_copy.description = "另一分組的獨立備註".into();
-    source.authenticators.push(cross_group_copy);
+    source.group_memberships.push(GroupMembership {
+        group_id: source.groups[2].id,
+        authenticator_id: source.authenticators[0].id,
+        sort_order: 0,
+    });
     let original = source.clone();
     let preview = prepare_full_restore(None, &source).unwrap();
     assert_eq!(preview.base, None);
+    assert_eq!(preview.index.group_members[&source.groups[1].id].len(), 3);
+    assert_eq!(preview.index.group_members[&source.groups[2].id].len(), 1);
+    assert_eq!(preview.index.group_members[&source.groups[3].id].len(), 0);
     assert_ne!(preview.candidate.vault_id, source.vault_id);
     assert_eq!(preview.candidate.revision, 0);
     assert_eq!(preview.candidate.groups, source.groups);
     assert_eq!(preview.candidate.authenticators, source.authenticators);
+    assert_eq!(
+        preview.candidate.group_memberships,
+        source.group_memberships
+    );
     assert_eq!(
         preview.candidate.service_time_sync,
         source.service_time_sync
@@ -88,37 +58,42 @@ fn replacement_keeps_target_container_identity() {
     assert_eq!(preview.candidate.revision, 88);
     assert_eq!(preview.candidate.groups, source.groups);
     assert_eq!(preview.candidate.authenticators, source.authenticators);
+    assert_eq!(
+        preview.candidate.group_memberships,
+        source.group_memberships
+    );
     assert_eq!(target, original);
 }
 
 #[test]
-fn maximum_capacity_restore_keeps_all_thousand_records_twenty_groups_and_empty_groups() {
+fn restore_keeps_all_records_and_empty_groups() {
     let mut source = source();
-    for index in source.groups.len()..20 {
-        source.groups.push(Group {
-            id: Uuid::new_v4(),
-            name: format!(" 原始分組 {index} "),
-            sort_order: index as u32,
-            is_ungrouped: false,
-        });
+    for index in source.groups.len()..50 {
+        add_group(&mut source, format!(" 原始分組 {index} "));
     }
     let template = source.authenticators[0].clone();
     source.authenticators.clear();
+    source.group_memberships.clear();
     for index in 0..1_000 {
         let mut record = template.clone();
         record.id = Uuid::new_v4();
-        record.group_id = source.groups[index / 100].id;
-        record.sort_order = (index % 100) as u32;
+        record.alias.clear();
+        let group = source.groups[index / 100].id;
         record.name = format!("原始標題 {index}");
         let mut seed = [0; 20];
         seed[..8].copy_from_slice(&(index as u64 + 1).to_be_bytes());
         record.secret = Secret::from_bytes(seed);
-        source.authenticators.insert(0, record);
+        source.append_authenticator(record, group, (index % 100) as u32);
     }
+    source.authenticators.reverse();
     source.validate().unwrap();
     let preview = prepare_full_restore(None, &source).unwrap();
-    assert_eq!(preview.candidate.groups.len(), 20);
+    assert_eq!(preview.candidate.groups.len(), 50);
     assert_eq!(preview.candidate.authenticators.len(), 1_000);
     assert_eq!(preview.candidate.groups, source.groups);
     assert_eq!(preview.candidate.authenticators, source.authenticators);
+    assert_eq!(
+        preview.candidate.group_memberships,
+        source.group_memberships
+    );
 }

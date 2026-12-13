@@ -1,6 +1,5 @@
 //! Construct a complete restore candidate from a backup snapshot.
-use crate::{Uuid, ValidatedBackup, VaultSnapshot};
-use std::collections::HashMap;
+use crate::{Uuid, ValidatedBackup, VaultIndex, VaultSnapshot};
 
 #[derive(Clone, Copy, Debug)]
 pub struct FullRestoreTarget {
@@ -17,10 +16,10 @@ impl From<&VaultSnapshot> for FullRestoreTarget {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct FullRestorePreview {
     pub candidate: VaultSnapshot,
-    pub group_counts: HashMap<Uuid, usize>,
+    pub index: Box<VaultIndex>,
     /// The acknowledged target identity and revision used to build this preview.
     /// `None` means the fixed working file must still be absent at confirmation.
     pub base: Option<(Uuid, u64)>,
@@ -42,16 +41,13 @@ pub fn prepare_full_restore_from_validated(
     target: Option<FullRestoreTarget>,
     source: ValidatedBackup,
 ) -> Result<FullRestorePreview, String> {
-    let ValidatedBackup {
-        snapshot: mut candidate,
-        index,
-    } = source;
+    let (mut candidate, index) = source.into_full_parts()?;
     let (vault_id, revision) = if let Some(target) = target {
         target
             .revision
             .checked_add(1)
             .ok_or("資料庫修訂號已達上限，無法保存還原結果。")?;
-        if target.vault_id != candidate.vault_id && index.ids.contains(&target.vault_id) {
+        if index.contains_id(&target.vault_id) {
             return Err(
                 "來源分組或驗證器的識別碼與目前資料庫識別碼衝突，無法保留原識別碼；請先核對來源。"
                     .into(),
@@ -61,7 +57,7 @@ pub fn prepare_full_restore_from_validated(
     } else {
         loop {
             let id = Uuid::new_v4();
-            if !index.ids.contains(&id) {
+            if id != candidate.vault_id && !index.contains_id(&id) {
                 break (id, 0);
             }
         }
@@ -70,11 +66,7 @@ pub fn prepare_full_restore_from_validated(
     candidate.revision = revision;
     Ok(FullRestorePreview {
         candidate,
-        group_counts: index
-            .group_orders
-            .into_iter()
-            .map(|(id, rows)| (id, rows.len()))
-            .collect(),
+        index,
         base: target.map(|target| (target.vault_id, target.revision)),
     })
 }

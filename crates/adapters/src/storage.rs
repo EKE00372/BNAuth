@@ -1,6 +1,8 @@
 //! Durable single-writer repository. All methods and Drop stay on its worker thread.
-use crate::{native, read_file_bytes, read_io_error, temp_cleanup_error, write_io_error};
-use bnauth_core::{ErrorCode, VaultSnapshot};
+use crate::{
+    native, operation_io_error, read_file_bytes, read_io_error, temp_cleanup_error, write_io_error,
+};
+use bnauth_core::{ErrorCode, ValidatedBackup, VaultSnapshot};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::io::Write;
@@ -20,9 +22,14 @@ pub struct CommitOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
-    volume: u32,
-    index: u64,
+pub(crate) struct FileIdentity {
+    pub(crate) volume: u32,
+    pub(crate) index: u64,
+}
+struct GuardedFileInfo {
+    identity: FileIdentity,
+    size: u64,
+    read_only: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
@@ -85,11 +92,13 @@ impl CleanupFailure {
 // The caller holds a handle that denies outside writes and renames throughout
 // identity capture and bounded reading.
 fn inspect_open(file: &mut File) -> Result<(Zeroizing<Vec<u8>>, FileStamp), String> {
-    let identity = platform::file_identity(file)?;
-    let size = file.metadata().map_err(read_io_error)?.len();
-    let bytes = read_file_bytes(file, size, read_io_error)?;
-    let hash = Sha256::digest(&*bytes).into();
-    Ok((bytes, FileStamp { identity, hash }))
+    let info = platform::guarded_file_info(file)?;
+    let bytes = read_file_bytes(file, info.size, read_io_error)?;
+    let stamp = FileStamp {
+        identity: info.identity,
+        hash: Sha256::digest(&*bytes).into(),
+    };
+    Ok((bytes, stamp))
 }
 
 fn stamp_open(file: &mut File) -> Result<FileStamp, String> {
@@ -105,9 +114,9 @@ struct OpenedPrimary<T> {
 fn open_primary(
     path: &Path,
     allow_rename: bool,
-) -> Result<Option<OpenedPrimary<VaultSnapshot>>, String> {
+) -> Result<Option<OpenedPrimary<ValidatedBackup>>, String> {
     read_primary(path, allow_rename, |bytes, _| {
-        native::decode(bytes).map_err(|error| {
+        native::decode_scoped(bytes, false).map_err(|error| {
             if ErrorCode::GroupBackupSelected.matches_message(&error) {
                 ErrorCode::GroupBackupSelected
                     .with_detail(
@@ -196,6 +205,11 @@ pub struct Repository {
 }
 impl Repository {
     pub fn open(path: PathBuf) -> Result<(Self, Option<VaultSnapshot>), String> {
+        let (repo, loaded) = Self::open_indexed(path)?;
+        Ok((repo, loaded.map(ValidatedBackup::into_snapshot)))
+    }
+
+    pub fn open_indexed(path: PathBuf) -> Result<(Self, Option<ValidatedBackup>), String> {
         let original_parent = path
             .parent()
             .ok_or("未指定資料檔所在的資料夾。")?
@@ -223,7 +237,7 @@ impl Repository {
             .as_ref()
             .ok()
             .and_then(Option::as_ref)
-            .map(|opened| AcknowledgedPrimary::new(&opened.decoded, opened.stamp));
+            .map(|opened| AcknowledgedPrimary::new(opened.decoded.snapshot(), opened.stamp));
         let cleanup = clean_startup_remnants(
             &remnants,
             &original_parent,
@@ -270,33 +284,13 @@ impl Repository {
         self.write_access_denied || self.primary_read_only
     }
 
-    /// The backup reader checked the records and the preview checked the target vault ID.
-    pub fn restore_from_preview(
-        &mut self,
-        candidate: &VaultSnapshot,
-    ) -> Result<CommitOutcome, String> {
-        let revision = self.validate_candidate(candidate, true)?;
-        self.commit_validated(candidate, revision)
-    }
-
     /// Candidate uses the last committed revision. This method owns revision advancement.
     pub fn commit(&mut self, candidate: &VaultSnapshot) -> Result<CommitOutcome, String> {
-        let revision = self.validate_candidate(candidate, false)?;
+        let revision = self.validate_candidate(candidate)?;
         self.commit_validated(candidate, revision)
     }
 
-    /// Save an edit whose changed records, groups and ordering were checked
-    /// against the acknowledged vault by the operation that prepared it.
-    pub fn commit_edit(&mut self, candidate: &VaultSnapshot) -> Result<CommitOutcome, String> {
-        let revision = self.validate_candidate(candidate, self.current.is_some())?;
-        self.commit_validated(candidate, revision)
-    }
-
-    fn validate_candidate(
-        &mut self,
-        candidate: &VaultSnapshot,
-        contents_checked: bool,
-    ) -> Result<u64, String> {
+    fn validate_candidate(&mut self, candidate: &VaultSnapshot) -> Result<u64, String> {
         if self.blocked {
             return Err(ErrorCode::WriteFailed
                 .with_detail("資料檔狀態需要檢查。請保留檔案並重新開啟 BNAuth。")
@@ -307,15 +301,15 @@ impl Repository {
                 .with_detail("上次保存留下的暫存檔尚未移除，請先按「清理暫存檔」。")
                 .to_string());
         }
-        self.primary_read_only = primary_is_read_only(self.primary_guard.as_ref())?;
+        // One live probe for this save or retry. The primary remains guarded
+        // through staging, and the path is checked again just before installation.
+        self.primary_read_only = self
+            .check_primary_path()?
+            .is_some_and(|info| info.read_only);
         if self.is_read_only() {
             return Err(ErrorCode::PermissionDenied.notice().to_string());
         }
-        if contents_checked {
-            candidate.validate_edit_metadata()?;
-        } else {
-            candidate.validate()?;
-        }
+        candidate.validate()?;
         match &self.current {
             Some(old) => {
                 if candidate.vault_id != old.vault_id || candidate.revision != old.revision {
@@ -327,10 +321,7 @@ impl Repository {
             }
             None => (),
         }
-        candidate
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| "資料檔的保存次數已達上限，無法繼續保存。".into())
+        native::next_revision(candidate.revision)
     }
 
     fn commit_validated(
@@ -338,9 +329,7 @@ impl Repository {
         candidate: &VaultSnapshot,
         revision: u64,
     ) -> Result<CommitOutcome, String> {
-        // The existing primary stays locked against writes and replacement while staging.
-        self.check_primary_path()?;
-        let mut next = candidate.file_view();
+        let mut next = candidate.clone();
         next.revision = revision;
         let encoded = native::encode_validated(&next)?;
         let transaction = Uuid::new_v4();
@@ -438,7 +427,7 @@ impl Repository {
             self.inject(FaultPoint::ReacquirePrimary).and_then(|()| {
                 read_primary(&self.path, false, |bytes, stamp| {
                     if stamp == staged.stamp {
-                        native::verify_written(bytes, candidate, revision)
+                        native::verify_written(bytes, &next)
                     } else if Some(stamp) == previous {
                         // This handle guards exactly the previously validated bytes.
                         Ok(())
@@ -453,9 +442,7 @@ impl Repository {
         let verified_primary = match opened {
             Ok(Some(opened)) if opened.stamp == staged.stamp => {
                 self.primary_guard = Some(opened.file);
-                let mut saved = candidate.clone();
-                saved.revision = revision;
-                Some((saved, opened.stamp))
+                Some((next, opened.stamp))
             }
             Ok(Some(opened)) if previous == Some(opened.stamp) => {
                 // Replace was refused and the complete readback found the
@@ -601,7 +588,8 @@ impl Repository {
         self.inject(FaultPoint::ReacquirePrimary)?;
         match (self.current, open_primary(&self.path, false)?) {
             (Some(expected), Some(opened))
-                if AcknowledgedPrimary::new(&opened.decoded, opened.stamp) == expected =>
+                if AcknowledgedPrimary::new(opened.decoded.snapshot(), opened.stamp)
+                    == expected =>
             {
                 self.primary_guard = Some(opened.file);
                 Ok(())
@@ -618,23 +606,22 @@ impl Repository {
         Ok(())
     }
 
-    fn check_primary_path(&self) -> Result<(), String> {
+    fn check_primary_path(&self) -> Result<Option<GuardedFileInfo>, String> {
         self.check_current_directory()?;
-        let matches = match (self.current, platform::open_guarded(&self.path, false)?) {
+        match (self.current, platform::open_guarded(&self.path, false)?) {
             (Some(expected), Some(file)) => {
-                platform::file_identity(&file)? == expected.stamp.identity
+                let info = platform::guarded_file_info(&file)?;
+                if info.identity == expected.stamp.identity {
+                    return Ok(Some(info));
+                }
             }
-            (None, None) => true,
+            (None, None) => return Ok(None),
             (None, Some(_)) => {
                 return Err("資料檔已由其他程式建立，已停止保存；請重新開啟 BNAuth。".into());
             }
-            (Some(_), None) => false,
-        };
-        if matches {
-            Ok(())
-        } else {
-            Err("資料檔已被其他程式修改，已停止保存；請重新開啟 BNAuth。".into())
+            (Some(_), None) => {}
         }
+        Err("資料檔已被其他程式修改，已停止保存；請重新開啟 BNAuth。".into())
     }
     fn install(&self, temp: &Path, rollback: &Path) -> Result<(), String> {
         #[cfg(test)]
@@ -881,8 +868,8 @@ fn recover_startup_primary(
     primary: &Path,
     remnants: &[PathBuf],
     read_only: bool,
-) -> Result<Option<OpenedPrimary<VaultSnapshot>>, String> {
-    let mut best: Option<(_, OpenedPrimary<VaultSnapshot>)> = None;
+) -> Result<Option<OpenedPrimary<ValidatedBackup>>, String> {
+    let mut best: Option<(_, OpenedPrimary<ValidatedBackup>)> = None;
     let mut failure = None;
     let in_use = ErrorCode::FileInUse.notice().to_string();
     for path in remnants {
@@ -893,7 +880,7 @@ fn recover_startup_primary(
         }
         match open_primary(path, !read_only) {
             Ok(Some(opened)) => {
-                let priority = (opened.decoded.revision, rollback, path);
+                let priority = (opened.decoded.snapshot().revision, rollback, path);
                 if best
                     .as_ref()
                     .is_none_or(|(previous, _)| priority > *previous)
@@ -1049,22 +1036,23 @@ enum Fault {
 #[cfg(windows)]
 mod platform {
     use super::*;
+    pub(super) use crate::file_access::delete_open;
+    use crate::file_access::{
+        handle_info, ntfs_volume_flags, open_directory, volume_directory_path,
+    };
     use std::{
         collections::HashSet,
-        ffi::{OsStr, OsString},
+        ffi::OsStr,
         os::windows::{
-            ffi::{OsStrExt, OsStringExt},
+            ffi::OsStrExt,
             fs::OpenOptionsExt,
-            io::{AsRawHandle, FromRawHandle},
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
         },
         ptr,
         sync::{Mutex, OnceLock},
     };
     use windows_sys::Win32::{
-        Foundation::{
-            CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED,
-            WAIT_OBJECT_0, WAIT_TIMEOUT,
-        },
+        Foundation::{GENERIC_READ, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Storage::FileSystem::*,
         System::{
             SystemServices::FILE_READ_ONLY_VOLUME,
@@ -1086,129 +1074,50 @@ mod platform {
     fn last_write_error() -> String {
         write_io_error(std::io::Error::last_os_error())
     }
-    struct Handle(HANDLE);
-    impl Drop for Handle {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-    fn open_attributes(path: &Path, flags: u32) -> Result<Handle, String> {
-        let path = wide(path.as_os_str())?;
-        let handle = unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                ptr::null(),
-                OPEN_EXISTING,
-                flags,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            Err(last_read_error())
-        } else {
-            Ok(Handle(handle))
-        }
-    }
-    fn open_directory(path: &Path) -> Result<Handle, String> {
-        let handle = open_attributes(path, FILE_FLAG_BACKUP_SEMANTICS)?;
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
-            return Err(last_read_error());
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-            return Err(ErrorCode::ReadFailed.notice().to_string());
-        }
-        Ok(handle)
-    }
+    const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
     pub(super) fn canonical_ntfs_directory(path: &Path) -> Result<NtfsDirectory, String> {
-        let handle = open_directory(path)?;
-        let mut fsname = [0u16; 32];
-        let mut volume_flags = 0;
-        if unsafe {
-            GetVolumeInformationByHandleW(
-                handle.0,
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut volume_flags,
-                fsname.as_mut_ptr(),
-                fsname.len() as u32,
-            )
-        } == 0
-        {
-            return Err(last_read_error());
-        }
-        let end = fsname.iter().position(|&v| v == 0).unwrap_or(fsname.len());
-        if String::from_utf16_lossy(&fsname[..end]) != "NTFS" {
-            return Err(ErrorCode::UnsupportedFilesystem.notice().to_string());
-        }
+        let handle = open_directory(path, 0, SHARE_ALL).map_err(read_io_error)?;
+        let volume_flags = ntfs_volume_flags(&handle)?;
         Ok(NtfsDirectory {
             path: volume_directory_path(&handle)?,
             read_only_volume: volume_flags & FILE_READ_ONLY_VOLUME != 0,
         })
     }
     pub(super) fn canonical_directory(path: &Path) -> Result<PathBuf, String> {
-        volume_directory_path(&open_directory(path)?)
+        volume_directory_path(&open_directory(path, 0, SHARE_ALL).map_err(read_io_error)?)
     }
-    fn volume_directory_path(handle: &Handle) -> Result<PathBuf, String> {
-        let mut buffer = vec![0u16; 1024];
-        loop {
-            let length = unsafe {
-                GetFinalPathNameByHandleW(
-                    handle.0,
-                    buffer.as_mut_ptr(),
-                    buffer.len() as u32,
-                    VOLUME_NAME_GUID | FILE_NAME_NORMALIZED,
-                )
-            };
-            if length == 0 {
-                return Err(last_read_error());
-            }
-            if length as usize >= buffer.len() {
-                if length > 32768 {
-                    return Err("資料檔路徑過長。".into());
-                }
-                buffer.resize(length as usize + 1, 0);
-                continue;
-            }
-            buffer.truncate(length as usize);
-            return Ok(PathBuf::from(OsString::from_wide(&buffer)));
-        }
+    fn probe_access(path: &Path, access: u32, flags: u32) -> std::io::Result<()> {
+        OpenOptions::new()
+            .read(true)
+            .access_mode(access)
+            .share_mode(SHARE_ALL)
+            .custom_flags(flags)
+            .open(path)
+            .map(drop)
+    }
+    pub fn directory_write_access(directory: &Path) -> std::io::Result<()> {
+        probe_access(directory, FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS)
+    }
+    fn access_denied(error: std::io::Error) -> bool {
+        operation_io_error(&error, ErrorCode::WriteFailed) == ErrorCode::PermissionDenied
+    }
+    pub fn replacement_denied(primary: &Path) -> bool {
+        // NTFS checks DELETE on the file or FILE_DELETE_CHILD on its parent.
+        // A sharing violation is expected while we hold the primary guard.
+        probe_access(primary, DELETE, FILE_FLAG_OPEN_REPARSE_POINT).is_err_and(access_denied)
     }
     pub fn save_access_denied(directory: &Path, primary: &Path) -> bool {
-        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_WRITE_PROTECT};
-
-        let denied = |path: &Path, access, flags| {
-            OpenOptions::new()
-                .read(true)
-                .access_mode(access)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-                .custom_flags(flags)
-                .open(path)
-                .is_err_and(|error| {
-                    matches!(
-                        error.raw_os_error().map(|code| code as u32),
-                        Some(ERROR_ACCESS_DENIED | ERROR_WRITE_PROTECT)
-                    )
-                })
-        };
-        // Stage a new file in the directory, then replace the existing primary. Opening for
-        // DELETE lets NTFS check both the file's DELETE and its parent's FILE_DELETE_CHILD.
-        denied(directory, FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS)
-            || denied(primary, DELETE, FILE_FLAG_OPEN_REPARSE_POINT)
+        directory_write_access(directory).is_err_and(access_denied) || replacement_denied(primary)
     }
     pub fn create_temp(path: &Path) -> std::io::Result<File> {
+        let (access, share) = crate::file_access::temporary_access();
         OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
-            .share_mode(FILE_SHARE_READ)
+            .access_mode(access)
+            .share_mode(share)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
     }
@@ -1216,77 +1125,51 @@ mod platform {
         open_guarded_io(path, delete).map_err(read_io_error)
     }
     pub(super) fn open_guarded_io(path: &Path, delete: bool) -> std::io::Result<Option<File>> {
-        open_guarded_wide(
-            &wide(path.as_os_str()).map_err(std::io::Error::other)?,
-            delete,
-        )
+        match OpenOptions::new()
+            .read(true)
+            .access_mode(GENERIC_READ | if delete { DELETE } else { 0 })
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
-    fn open_guarded_wide(path: &[u16], delete: bool) -> std::io::Result<Option<File>> {
-        let handle = unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                GENERIC_READ | if delete { DELETE } else { 0 },
-                FILE_SHARE_READ,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Ok(None)
-            } else {
-                Err(error)
+    impl From<&BY_HANDLE_FILE_INFORMATION> for FileIdentity {
+        fn from(info: &BY_HANDLE_FILE_INFORMATION) -> Self {
+            Self {
+                volume: info.dwVolumeSerialNumber,
+                index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
             }
-        } else {
-            // File owns this handle; no Handle wrapper may close it a second time.
-            Ok(Some(unsafe { File::from_raw_handle(handle) }))
         }
     }
-    pub fn file_identity(file: &File) -> Result<FileIdentity, String> {
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(last_read_error());
-        }
+    pub(super) fn guarded_file_info(file: &File) -> Result<GuardedFileInfo, String> {
+        let info = handle_info(file).map_err(read_io_error)?;
         if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err("資料檔必須是一般檔案，不能是資料夾或指向其他位置的連結。".into());
         }
         if info.nNumberOfLinks != 1 {
             return Err("這份資料檔與其他位置共用同一份內容，請先複製成獨立檔案再開啟。".into());
         }
-        Ok(FileIdentity {
-            volume: info.dwVolumeSerialNumber,
-            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        Ok(GuardedFileInfo {
+            identity: FileIdentity::from(&info),
+            size,
+            read_only: info.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0,
         })
-    }
-    pub fn delete_open(file: &File) -> std::io::Result<()> {
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-        if unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle(),
-                FileDispositionInfo,
-                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
-                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-            )
-        } == 0
-        {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
     }
     pub(super) fn delete_startup_remnant(path: &Path) -> std::io::Result<()> {
         if let Some(file) = open_guarded_io(path, true)? {
-            file_identity(&file).map_err(std::io::Error::other)?;
+            guarded_file_info(&file).map_err(std::io::Error::other)?;
             delete_open(&file)?;
         }
         Ok(())
     }
     static HELD: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     pub struct Lock {
-        handle: Handle,
+        handle: OwnedHandle,
         name: String,
     }
     impl Lock {
@@ -1305,8 +1188,9 @@ mod platform {
             if handle.is_null() {
                 return Err(last_read_error());
             }
-            let handle = Handle(handle);
-            match unsafe { WaitForSingleObject(handle.0, 0) } {
+            // CreateMutexW transferred one handle to this lock.
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+            match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
                 WAIT_OBJECT_0 | WAIT_ABANDONED => {}
                 WAIT_TIMEOUT => return Err(ErrorCode::FileInUse.notice().to_string()),
                 _ => return Err(last_read_error()),
@@ -1318,7 +1202,7 @@ mod platform {
     impl Drop for Lock {
         fn drop(&mut self) {
             unsafe {
-                ReleaseMutex(self.handle.0);
+                ReleaseMutex(self.handle.as_raw_handle());
             }
             if let Ok(mut held) = HELD.get_or_init(|| Mutex::new(HashSet::new())).lock() {
                 held.remove(&self.name);
@@ -1378,7 +1262,7 @@ mod platform {
     pub(super) fn open_guarded_io(_: &Path, _: bool) -> std::io::Result<Option<File>> {
         Err(std::io::Error::other("不支援的平台。"))
     }
-    pub fn file_identity(_: &File) -> Result<FileIdentity, String> {
+    pub(super) fn guarded_file_info(_: &File) -> Result<GuardedFileInfo, String> {
         Err("不支援的平台。".into())
     }
     pub fn delete_open(_: &File) -> std::io::Result<()> {

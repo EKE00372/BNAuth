@@ -1,7 +1,7 @@
 use crate::otp_cache::PreviewCode;
 use bnauth_app::{Application, CommitOutcome, Repository};
 use bnauth_core::{
-    ImportPreview, TimeSyncRecord, VaultSnapshot,
+    ImportPreview, RecoveryTarget, TimeSyncRecord, Uuid, VaultSnapshot,
     clock::{ClockStatus, RuntimeClock, SyncSample},
 };
 use eframe::egui::{
@@ -15,14 +15,14 @@ use std::{
 use zeroize::Zeroize;
 
 // Full client size, including the custom title bar, in logical points.
-pub const DEFAULT_WINDOW_WIDTH: u32 = 400;
-pub const DEFAULT_WINDOW_HEIGHT: u32 = 860 + crate::window_chrome::TITLE_BAR_HEIGHT as u32;
 pub const MIN_WINDOW_WIDTH: u32 = 400;
+pub const DEFAULT_WINDOW_WIDTH: u32 = MIN_WINDOW_WIDTH;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 860 + crate::window_chrome::TITLE_BAR_HEIGHT as u32;
 pub const MIN_WINDOW_HEIGHT: u32 = 540 + crate::window_chrome::TITLE_BAR_HEIGHT as u32;
 pub const MAX_WINDOW_WIDTH: u32 = 2160;
 pub const MAX_WINDOW_HEIGHT: u32 = 3840;
 
-struct DiskRepository(bnauth_adapters::storage::Repository);
+pub(crate) struct DiskRepository(pub(crate) bnauth_adapters::storage::Repository);
 fn disk_outcome(saved: bnauth_adapters::storage::CommitOutcome) -> CommitOutcome {
     CommitOutcome {
         snapshot: saved.snapshot,
@@ -42,17 +42,11 @@ impl Repository for DiskRepository {
     fn commit(&mut self, candidate: &VaultSnapshot) -> Result<CommitOutcome, String> {
         self.0.commit(candidate).map(disk_outcome)
     }
-    fn commit_edit(&mut self, candidate: &VaultSnapshot) -> Result<CommitOutcome, String> {
-        self.0.commit_edit(candidate).map(disk_outcome)
-    }
     fn retry_cleanup(&mut self) -> Result<(), String> {
         self.0.retry_cleanup()
     }
     fn defer_cleanup(&mut self) {
         self.0.defer_cleanup();
-    }
-    fn restore_from_preview(&mut self, candidate: &VaultSnapshot) -> Result<CommitOutcome, String> {
-        self.0.restore_from_preview(candidate).map(disk_outcome)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -316,11 +310,11 @@ fn primary_monitor_work_area(_pixels_per_point: f32) -> Option<Rect> {
 }
 
 pub enum ListEdit {
-    EditEntry(usize),
-    Copy(u64),
-    Move(crate::model::GroupOrderEdit),
-    Reorder(crate::model::GroupOrderEdit),
-    Delete(crate::model::EntryDeletion),
+    Refresh,
+    Groups,
+    Move,
+    Import(PendingImport),
+    Delete(Vec<Uuid>),
 }
 
 pub enum PendingImport {
@@ -328,17 +322,6 @@ pub enum PendingImport {
     FromEmail,
     Created,
     Group,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ExportStage {
-    ChoosePath,
-    WriteFile,
-}
-
-pub struct ExportJob {
-    pub stage: ExportStage,
-    pub result: Receiver<Result<Option<PathBuf>, String>>,
 }
 
 /// Wake the event loop after the result is available, including a disconnected worker.
@@ -371,11 +354,74 @@ impl<T> Drop for WorkerReply<T> {
     }
 }
 
+type FileReceiver<T> = Receiver<Result<Option<T>, String>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExportStage {
+    ChoosePath,
+    WriteFile,
+}
+
+pub struct ExportJob {
+    pub stage: ExportStage,
+    pub result: FileReceiver<PathBuf>,
+}
+
+pub(crate) fn start_file_job<T: Send + 'static>(
+    ctx: &Context,
+    name: &str,
+    failure: bnauth_core::ErrorCode,
+    job: impl FnOnce() -> Result<Option<T>, String> + Send + 'static,
+) -> Result<FileReceiver<T>, String> {
+    let (tx, rx) = worker_channel(ctx);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || tx.send(job()))
+        .map_err(|_| failure.notice().to_string())?;
+    Ok(rx)
+}
+
+pub(crate) fn poll_file_job<T>(
+    rx: &FileReceiver<T>,
+    failure: bnauth_core::ErrorCode,
+) -> Option<Result<Option<T>, String>> {
+    use std::sync::mpsc::TryRecvError;
+    match rx.try_recv() {
+        Ok(result) => Some(result),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(Err(failure.notice().to_string())),
+    }
+}
+
+/// Cancelling a picker releases the worker but leaves the preview and error untouched.
+pub(crate) fn poll_backup<T>(rx: &mut Option<FileReceiver<T>>) -> Option<(Option<T>, String)> {
+    let result = poll_file_job(rx.as_ref()?, bnauth_core::ErrorCode::ReadFailed)?;
+    *rx = None;
+    match result {
+        Ok(Some(file)) => Some((Some(file), String::new())),
+        Ok(None) => None,
+        Err(error) => Some((None, error)),
+    }
+}
+
+pub(crate) enum PendingSave {
+    Create,
+    Edit(ListEdit),
+    Restore {
+        index: Box<bnauth_core::VaultIndex>,
+        // A retry needs the original clock even after a manual override.
+        backup_clock: Option<TimeSyncRecord>,
+    },
+    Clock,
+}
+
 pub struct RuntimeState {
     pub ui_ctx: Context,
     pub app: Application,
-    pub recovery: crate::app::email_recovery::Recovery,
-    pub create_bind: crate::app::create_bind::Creation,
+    #[cfg(test)]
+    pub(crate) recovery_dispatch: Option<crate::app::email_recovery::Dispatch>,
+    #[cfg(test)]
+    pub(crate) bind_dispatch: Option<crate::app::create_bind::Dispatch>,
     pub path: PathBuf,
     pub clock: RuntimeClock,
     pub frame_time: i64,
@@ -385,107 +431,92 @@ pub struct RuntimeState {
     pub sync_requests: usize,
     pub export_job: Option<ExportJob>,
     pub export_cleanup: Arc<Mutex<bnauth_adapters::export_file::ExportCleanup>>,
-    pub group_import_rx: Option<Receiver<Result<Option<GroupImportResponse>, String>>>,
-    pub pending_list_edit: Option<ListEdit>,
-    pub pending_groups: Option<Box<crate::model::GroupDraft>>,
-    pub pending_import: Option<PendingImport>,
-    pub full_restore_rx:
-        Option<Receiver<Result<Option<crate::app::full_restore::RestoreFile>, String>>>,
-    pub pending_full_restore: bool,
+    pub group_import_rx: Option<FileReceiver<GroupImportFile>>,
+    pub full_restore_rx: Option<FileReceiver<crate::app::full_restore::RestoreFile>>,
+    pub(crate) pending_save: Option<PendingSave>,
     pub pending_clock_record: Option<bnauth_core::TimeSyncRecord>,
     pub clock_save_inflight: Option<bnauth_core::TimeSyncRecord>,
     pub pending_clock_manual: bool,
     pub clock_save_manual: bool,
-    pub pending_clock_merge: bool,
     pub close_requested: bool,
-    pub save_after_cleanup: bool,
     pub clock_notices: ClockStatusNotices,
 }
 
 impl RuntimeState {
-    pub fn commit_with_pending_clock(
-        &mut self,
-        candidate: VaultSnapshot,
-        import: Option<PendingImport>,
-    ) -> Result<(), String> {
-        self.commit_prepared_with_pending_clock(import, || candidate)
+    pub(crate) fn vault_for_add(&self) -> Result<&VaultSnapshot, &'static str> {
+        if !self.app.repository_state.allows_writes() {
+            return Err("目前無法新增驗證器。");
+        }
+        if self.app.phase != bnauth_app::Phase::Ready || self.app.shows_save_status() {
+            return Err("請先確認資料檔可保存。");
+        }
+        self.app.current.as_deref().ok_or("資料檔尚未開啟。")
     }
 
-    pub fn commit_prepared_with_pending_clock(
+    /// Merge the pending clock into a local edit. Remember its origin until save or discard.
+    pub fn queue_edit(
         &mut self,
-        import: Option<PendingImport>,
+        edit: ListEdit,
         take_candidate: impl FnOnce() -> VaultSnapshot,
     ) -> Result<(), String> {
-        let record = self.pending_clock_record.clone();
-        let mut queued = false;
-        let result = self.app.commit_edit(import.is_some(), || {
+        let record = &self.pending_clock_record;
+        self.app.commit(|| {
             let mut candidate = take_candidate();
             if record.is_some() {
-                candidate.service_time_sync.battlenet.clone_from(&record);
+                candidate.service_time_sync.battlenet.clone_from(record);
             }
-            queued = true;
             candidate
-        });
-        if queued {
-            self.pending_import = import;
-            self.pending_clock_merge = true;
-            self.clock_save_manual = record.is_some() && self.pending_clock_manual;
-            self.clock_save_inflight = record;
-        }
-        result
+        })?;
+        self.pending_save = Some(PendingSave::Edit(edit));
+        self.track_save_clock(record.clone());
+        Ok(())
     }
 
     pub fn retry_pending_save(&mut self) -> Result<(), String> {
         if self.app.repository_state.cleanup_required && self.app.has_pending() {
-            self.app.retry_cleanup()?;
-            self.save_after_cleanup = true;
-            return Ok(());
+            return self.app.retry_cleanup();
         }
-        if self.pending_full_restore {
-            let Some(record) = self.restore_clock_override(self.app.pending_time_sync()) else {
+        let clock = match &self.pending_save {
+            Some(PendingSave::Create) | None => return self.app.retry(),
+            Some(PendingSave::Edit(_)) if self.pending_clock_record.is_none() => {
                 return self.app.retry();
-            };
-            self.app.retry_with_clock(record.clone())?;
-            self.pending_clock_merge = true;
-            self.clock_save_manual = record.is_some() && self.pending_clock_manual;
-            self.clock_save_inflight = record;
-            return Ok(());
-        }
-        let merge_clock = self.pending_clock_merge;
-        let clock_only = !merge_clock && self.clock_save_inflight.is_some();
-        let record = if clock_only || merge_clock {
-            self.pending_clock_record.clone()
-        } else {
-            None
+            }
+            Some(PendingSave::Clock) if self.pending_clock_is_current() => {
+                self.app.discard();
+                self.pending_save = None;
+                self.clear_pending_clock_save();
+                return Ok(());
+            }
+            Some(PendingSave::Edit(_) | PendingSave::Clock) => {
+                self.app
+                    .retry_with_clock(self.pending_clock_record.clone())?;
+                self.pending_clock_record.clone()
+            }
+            Some(PendingSave::Restore { backup_clock, .. }) => {
+                let replacement = self.restore_clock_override(backup_clock.as_ref());
+                let record = replacement.as_ref().unwrap_or(backup_clock);
+                if self.app.pending_time_sync() == record.as_ref() {
+                    self.app.retry()?;
+                } else {
+                    self.app.retry_with_clock(record.clone())?;
+                }
+                replacement.flatten()
+            }
         };
-
-        if clock_only
-            && self
-                .app
-                .current
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.service_time_sync.battlenet == record)
-        {
-            self.app.discard();
-            self.clear_pending_clock_save();
-            return Ok(());
-        }
-        if !clock_only && record.is_none() {
-            return self.app.retry();
-        }
-
-        self.app.retry_with_clock(record.clone())?;
-        self.pending_clock_merge = merge_clock;
-        self.clock_save_manual = record.is_some() && self.pending_clock_manual;
-        self.clock_save_inflight = record;
+        self.track_save_clock(clock);
         Ok(())
+    }
+
+    pub(crate) fn pending_clock_is_current(&self) -> bool {
+        self.app.current.as_ref().is_some_and(|snapshot| {
+            snapshot.service_time_sync.battlenet == self.pending_clock_record
+        })
     }
 
     pub(crate) fn clear_pending_clock_save(&mut self) {
         self.pending_clock_record = None;
-        self.clock_save_inflight = None;
         self.pending_clock_manual = false;
-        self.clock_save_manual = false;
+        self.track_save_clock(None);
     }
 
     pub(crate) fn unusable_backup_clock(record: Option<&TimeSyncRecord>) -> bool {
@@ -510,37 +541,43 @@ impl RuntimeState {
         }
     }
 
+    pub(crate) fn track_save_clock(&mut self, record: Option<TimeSyncRecord>) {
+        self.clock_save_manual = record.is_some() && self.pending_clock_manual;
+        self.clock_save_inflight = record;
+    }
+
     pub fn file_job_in_progress(&self) -> bool {
         self.export_job.is_some()
             || self.group_import_rx.is_some()
             || self.full_restore_rx.is_some()
     }
 
+    pub fn can_open_file_dialog(&self) -> bool {
+        !self.close_requested && !self.file_job_in_progress()
+    }
+
     pub fn close_blocked(&self) -> bool {
-        self.app.saving
-            || self.app.cleaning
-            || self.recovery.in_progress()
-            || self.create_bind.in_progress()
+        self.app.shows_save_status()
             || self.file_job_in_progress()
             || (self.pending_clock_record.is_some() && self.app.repository_state.allows_writes())
-            || self.app.has_pending()
-            || (self.app.warning.is_some() && !self.app.repository_state.blocked)
     }
 
     pub fn new(ui_ctx: Context) -> Self {
+        // Resolve directory junctions once, so the primary and every export stay together.
         let location = std::env::current_exe()
-            .map_err(|_| "無法取得程式所在目錄。".to_owned())
-            .and_then(|exe| {
-                exe.parent()
-                    .map(|p| p.join("BNAuth.bnauth"))
-                    .ok_or("無法取得資料檔位置。".to_owned())
-            });
+            .and_then(|mut exe| {
+                exe.pop();
+                std::fs::canonicalize(exe)
+            })
+            .map(|directory| directory.join("BNAuth.bnauth"))
+            .map_err(|_| "無法取得程式所在目錄。".to_owned());
         let path = location.clone().unwrap_or_default();
         let wake = ui_ctx.clone();
         let app = Application::start_with_notify(
             Box::new(move || {
                 let path = location.clone()?;
-                let (repository, snapshot) = bnauth_adapters::storage::Repository::open(path)?;
+                let (repository, snapshot) =
+                    bnauth_adapters::storage::Repository::open_indexed(path)?;
                 Ok((Box::new(DiskRepository(repository)), snapshot))
             }),
             move || wake.request_repaint(),
@@ -548,8 +585,10 @@ impl RuntimeState {
         Self {
             ui_ctx,
             app,
-            recovery: crate::app::email_recovery::Recovery::default(),
-            create_bind: crate::app::create_bind::Creation::default(),
+            #[cfg(test)]
+            recovery_dispatch: None,
+            #[cfg(test)]
+            bind_dispatch: None,
             path,
             clock: RuntimeClock::new(),
             frame_time: bnauth_core::now_ms(),
@@ -560,36 +599,22 @@ impl RuntimeState {
             export_job: None,
             export_cleanup: Default::default(),
             group_import_rx: None,
-            pending_list_edit: None,
-            pending_groups: None,
-            pending_import: None,
             full_restore_rx: None,
-            pending_full_restore: false,
+            pending_save: None,
             pending_clock_record: None,
             clock_save_inflight: None,
             pending_clock_manual: false,
             clock_save_manual: false,
-            pending_clock_merge: false,
             close_requested: false,
-            save_after_cleanup: false,
             clock_notices: ClockStatusNotices::default(),
         }
     }
 }
+
 pub struct GroupImportFile {
     pub path: PathBuf,
-    pub source_group: String,
-    pub source_count: usize,
-    pub preview: Option<Box<bnauth_core::GroupImportPreview>>,
+    pub preview: bnauth_core::GroupImportPreview,
     pub preview_code: PreviewCode,
-}
-
-pub enum GroupImportResponse {
-    Selected {
-        path: PathBuf,
-        source: Box<bnauth_core::ValidatedBackup>,
-    },
-    Prepared(Box<bnauth_core::GroupImportPreview>),
 }
 
 #[derive(Default)]
@@ -598,29 +623,74 @@ pub struct GroupImportForm {
     pub error: String,
 }
 
-pub struct ImportForm {
+#[derive(Default)]
+pub(crate) struct EntryFields {
     pub name: String,
     pub description: String,
+    pub alias: String,
+    pub invalid_name: bool,
+    pub invalid_alias: bool,
+}
+
+impl EntryFields {
+    pub fn invalid(&self) -> bool {
+        self.invalid_name || self.invalid_alias
+    }
+
+    pub fn add_target(
+        &mut self,
+        model: &crate::model::VaultModel,
+        group: Uuid,
+    ) -> Result<RecoveryTarget<'_>, String> {
+        self.invalid_name = self.name.trim().is_empty();
+        let alias = model.check_alias(&self.alias, None);
+        self.invalid_alias = alias.is_err();
+        alias?;
+        if self.invalid_name {
+            return Err(bnauth_core::MISSING_ENTRY_NAME.into());
+        }
+        Ok(RecoveryTarget {
+            name: &self.name,
+            description: &self.description,
+            alias: &self.alias,
+            group,
+        })
+    }
+}
+
+pub(crate) fn check_recovered_secret(
+    model: &crate::model::VaultModel,
+    secret: &bnauth_core::Secret,
+) -> Result<(), String> {
+    if let Some(entry) = model.entry_by_secret(secret) {
+        return Err(format!(
+            "此密鑰已存在於「{}」分組，無法重複新增。請改用「複製到分組」或「移動至分組」。",
+            model.group_names(entry, "」／「")
+        ));
+    }
+    Ok(())
+}
+
+pub struct ImportForm {
+    pub fields: EntryFields,
     pub secret: String,
     pub serial: String,
     pub restore: String,
-    pub group: u64,
+    pub group: Uuid,
     pub error: String,
     pub preview: Option<ImportPreview>,
     pub preview_code: PreviewCode,
     pub reveal_preview: bool,
     pub serial_is_embedded: bool,
     pub packed_key: Option<Result<bnauth_core::ManualMaterial, String>>,
-    pub invalid_name: bool,
     pub invalid_secret: bool,
     pub invalid_serial: bool,
     pub invalid_restore: bool,
 }
 impl ImportForm {
-    pub fn new(group: u64) -> Self {
+    pub fn new(group: Uuid) -> Self {
         Self {
-            name: String::new(),
-            description: String::new(),
+            fields: EntryFields::default(),
             secret: String::new(),
             serial: String::new(),
             restore: String::new(),
@@ -631,7 +701,6 @@ impl ImportForm {
             reveal_preview: false,
             serial_is_embedded: false,
             packed_key: None,
-            invalid_name: false,
             invalid_secret: false,
             invalid_serial: false,
             invalid_restore: false,
@@ -647,7 +716,7 @@ impl ImportForm {
     pub fn prepare_preview(
         &mut self,
         vault: &VaultSnapshot,
-        group: impl Into<bnauth_core::ImportGroup>,
+        model: &crate::model::VaultModel,
     ) -> Result<(), String> {
         // Drop a stale candidate before parsing so an error can never confirm it.
         drop(self.take_preview());
@@ -664,13 +733,13 @@ impl ImportForm {
             .clone()
             .unwrap_or_else(|| bnauth_core::ManualMaterial::from_key(&self.secret));
         self.invalid_secret = key.is_err();
+        let target = self.fields.add_target(model, self.group);
         let serial = serial?;
         restore?;
         let material = key?.with_fields(serial, &self.restore)?;
-        self.preview = Some(
-            bnauth_core::prepare_import(vault, &self.name, &self.description, group, material)?
-                .preview,
-        );
+        let destination = target?.prepare(vault)?;
+        check_recovered_secret(model, &material.secret)?;
+        self.preview = Some(destination.manual_preview(material));
         self.error.clear();
         Ok(())
     }

@@ -1,3 +1,4 @@
+pub mod common;
 use bnauth_adapters::{
     export_file::{self, Format},
     native,
@@ -5,32 +6,10 @@ use bnauth_adapters::{
     winauth2,
 };
 use bnauth_core::{
-    Group, Secret, TIME_SOURCE, TimeSyncRecord, Uuid, VaultSnapshot,
+    Group, GroupMembership, Secret, TIME_SOURCE, TimeSyncRecord, Uuid, VaultSnapshot,
     clock::{RuntimeClock, system_now_ms},
-    parse_manual, prepare_import,
 };
-use std::{fs, path::PathBuf};
-
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("BNAuth-shared-clock-{}", Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        if let Ok(entries) = fs::read_dir(&self.0) {
-            for entry in entries.flatten() {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-        let _ = fs::remove_dir(&self.0);
-    }
-}
+use common::{CODES, Directory, sample};
 
 fn fixture(offset_ms: i64) -> VaultSnapshot {
     const SAMPLE_TIME: i64 = 1_800_000_000_000;
@@ -43,31 +22,27 @@ fn fixture(offset_ms: i64) -> VaultSnapshot {
             is_ungrouped: false,
         });
     }
-    snapshot = prepare_import(
+    snapshot = sample(
         &snapshot,
+        1,
         "公開RFC測試驗證器",
         " 原始備註\r\n原文 ",
-        snapshot.groups[1].id,
-        parse_manual(
-            "3132333435363738393031323334353637383930",
-            "US-1234-5678-9012",
-            "AbCd123456",
-        )
-        .unwrap(),
+        CODES,
     )
-    .unwrap()
     .candidate(&snapshot)
     .unwrap();
     let mut second = snapshot.authenticators[0].clone();
     second.id = Uuid::new_v4();
     second.name = "原始分組的第二個驗證器".into();
     second.secret = Secret::from_bytes([2; 20]);
-    second.sort_order = 1;
-    snapshot.authenticators.push(second.clone());
-    second.id = Uuid::new_v4();
-    second.group_id = snapshot.groups[0].id;
-    second.sort_order = 0;
-    second.name = "未分組的驗證器".into();
+    second.alias = "共用-A1".into();
+    for group in [1, 0] {
+        snapshot.group_memberships.push(GroupMembership {
+            group_id: snapshot.groups[group].id,
+            authenticator_id: second.id,
+            sort_order: group as u32,
+        });
+    }
     snapshot.authenticators.push(second);
     snapshot.service_time_sync.battlenet = Some(TimeSyncRecord {
         source: TIME_SOURCE.into(),
@@ -84,17 +59,12 @@ fn fixture(offset_ms: i64) -> VaultSnapshot {
 fn disk_reopen_uses_the_same_shared_calibration_for_rows_backups_and_xml_including_real_zero() {
     for offset_ms in [-1_234, 4_321, 0] {
         let directory = Directory::new();
-        let primary = directory.0.join("BNAuth.bnauth");
+        let primary = directory.vault();
         let source = fixture(offset_ms);
         let expected_calibration = source.service_time_sync.battlenet.clone();
         let (mut repository, missing) = Repository::open(primary.clone()).unwrap();
         assert!(missing.is_none());
         let saved = repository.commit(&source).unwrap().snapshot;
-        assert!(std::ptr::eq(&*saved.groups, &*source.groups));
-        assert!(std::ptr::eq(
-            &*saved.authenticators,
-            &*source.authenticators
-        ));
         drop(repository);
 
         let (repository, reopened) = Repository::open(primary.clone()).unwrap();
@@ -102,6 +72,7 @@ fn disk_reopen_uses_the_same_shared_calibration_for_rows_backups_and_xml_includi
         assert_eq!(reopened, saved);
         assert_eq!(reopened.groups, source.groups);
         assert_eq!(reopened.authenticators, source.authenticators);
+        assert_eq!(reopened.group_memberships, source.group_memberships);
         assert_eq!(reopened.service_time_sync.battlenet, expected_calibration);
         let mut shared_clock =
             RuntimeClock::from_saved(reopened.service_time_sync.battlenet.as_ref()).unwrap();
@@ -120,9 +91,9 @@ fn disk_reopen_uses_the_same_shared_calibration_for_rows_backups_and_xml_includi
         for record in reopened.authenticators.iter() {
             assert!(
                 reopened
-                    .groups
+                    .group_memberships
                     .iter()
-                    .any(|group| group.id == record.group_id)
+                    .any(|membership| membership.authenticator_id == record.id)
             );
             let xml = winauth2::encode(record, shared_clock.offset_ms()).unwrap();
             let xml_offset = if offset_ms == 0 { 1 } else { offset_ms };
@@ -130,9 +101,8 @@ fn disk_reopen_uses_the_same_shared_calibration_for_rows_backups_and_xml_includi
             assert_eq!(shared_clock.offset_ms(), Some(offset_ms));
         }
 
-        let full_backup = directory.0.join("完整備份.bnauth");
-        export_file::write(
-            &full_backup,
+        let full_backup = export_file::write(
+            &directory.0.join("完整備份.bnauth"),
             &native::encode(&reopened).unwrap(),
             Format::Full,
             Some(&primary),
@@ -141,9 +111,8 @@ fn disk_reopen_uses_the_same_shared_calibration_for_rows_backups_and_xml_includi
         let backed_up = native::read_full(&full_backup).unwrap();
         assert_eq!(backed_up, reopened);
         let group = reopened.export_group(reopened.groups[1].id).unwrap();
-        let group_backup = directory.0.join("分組備份.bnauth");
-        export_file::write(
-            &group_backup,
+        let group_backup = export_file::write(
+            &directory.0.join("分組備份.bnauth"),
             &native::encode_group(&group).unwrap(),
             Format::Group,
             Some(&primary),

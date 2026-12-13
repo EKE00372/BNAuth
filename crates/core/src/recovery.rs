@@ -1,7 +1,7 @@
 use crate::{
-    Authenticator, ImportGroup, LegacyField, MAX_ENTRIES, Secret, Uuid, VaultSnapshot,
-    manual::{validate_authenticator_details, validate_restore},
-    normalize_serial,
+    Authenticator, ManualMaterial, Secret, Uuid, VaultSnapshot,
+    manual::{check_recovery, validate_restore},
+    normalize_serial, validate_alias, validate_description, validate_entry_name,
 };
 use zeroize::Zeroizing;
 
@@ -38,61 +38,68 @@ impl RecoveryMaterial {
 }
 
 #[derive(Clone, Copy)]
-pub struct RecoveryTarget<'a, G = Uuid> {
+pub struct RecoveryTarget<'a> {
     pub name: &'a str,
     pub description: &'a str,
-    pub group: G,
+    pub alias: &'a str,
+    pub group: Uuid,
 }
 
-impl<G: Copy + Into<ImportGroup>> RecoveryTarget<'_, G> {
-    /// Check the intended destination before starting a recovery job.
+impl RecoveryTarget<'_> {
     pub fn validate(&self, vault: &VaultSnapshot) -> Result<(), String> {
-        self.validated_sort_order(vault).map(|_| ())
+        validate_entry_name(self.name)?;
+        validate_description(self.description)?;
+        validate_alias(self.alias)?;
+        if !vault.groups.iter().any(|group| group.id == self.group) {
+            return Err("目標分組已不存在。".into());
+        }
+        Ok(())
     }
 
-    /// Keep the validated placement for this committed revision during recovery.
     pub fn prepare(&self, vault: &VaultSnapshot) -> Result<RecoveryDestination, String> {
-        let sort_order = self.validated_sort_order(vault)?;
+        self.validate(vault)?;
         Ok(RecoveryDestination {
             base_version: (vault.vault_id, vault.revision),
-            group: self.group.into().id,
-            sort_order,
         })
-    }
-
-    fn validated_sort_order(&self, vault: &VaultSnapshot) -> Result<u32, String> {
-        validate_authenticator_details(self.name, self.description)?;
-        if vault.authenticators.len() >= MAX_ENTRIES {
-            return Err("驗證器數量已達上限。".into());
-        }
-        self.group.into().append_order(vault)
     }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecoveryDestination {
     base_version: (Uuid, u64),
-    group: Uuid,
-    sort_order: u32,
 }
 
 impl RecoveryDestination {
+    /// Recovery callers check the key against their index before constructing a preview.
+    pub fn manual_preview(self, material: ManualMaterial) -> ImportPreview {
+        ImportPreview {
+            destination: self,
+            secret: material.secret,
+            serial: material.serial,
+            restore_code: material.restore_code.map(Zeroizing::new),
+        }
+    }
+
+    pub fn check_vault(&self, vault: &VaultSnapshot) -> Result<(), String> {
+        if (vault.vault_id, vault.revision) != self.base_version {
+            return Err("恢復時使用的資料庫已變更。".into());
+        }
+        Ok(())
+    }
+
     pub fn preview(
         self,
         vault: &VaultSnapshot,
         material: RecoveryMaterial,
         secret: Secret,
     ) -> Result<ImportPreview, String> {
-        if (vault.vault_id, vault.revision) != self.base_version {
-            return Err("恢復時使用的資料庫已變更。".into());
-        }
-        Ok(ImportPreview::new(
-            vault,
-            self,
+        self.check_vault(vault)?;
+        Ok(ImportPreview {
+            destination: self,
             secret,
-            Some(material.serial),
-            Some(material.restore_code),
-        ))
+            serial: Some(material.serial),
+            restore_code: Some(material.restore_code),
+        })
     }
 }
 
@@ -103,71 +110,32 @@ pub struct ImportPreview {
     pub secret: Secret,
     serial: Option<String>,
     restore_code: Option<Zeroizing<String>>,
-    pub matches: Vec<(String, String)>,
 }
 
 impl ImportPreview {
-    pub(crate) fn new(
-        vault: &VaultSnapshot,
-        destination: RecoveryDestination,
-        secret: Secret,
-        serial: Option<String>,
-        restore_code: Option<Zeroizing<String>>,
-    ) -> Self {
-        let matches = vault.matching_authenticator_names(&secret);
-        Self {
-            destination,
-            secret,
-            serial,
-            restore_code,
-            matches,
-        }
-    }
-
     /// Apply the final form values and create one record at the time of confirmation.
     pub fn confirm(
         &self,
         vault: &VaultSnapshot,
-        target: RecoveryTarget<'_, impl Copy + Into<ImportGroup>>,
+        target: RecoveryTarget<'_>,
     ) -> Result<VaultSnapshot, String> {
-        if self.destination.base_version != (vault.vault_id, vault.revision) {
-            return Err("資料庫已變更，請重新核對恢復結果。".into());
-        }
-        validate_authenticator_details(target.name, target.description)?;
-        let group = target.group.into();
-        let order = if group.id == self.destination.group {
-            self.destination.sort_order
-        } else {
-            group.append_order(vault)?
-        };
+        self.destination.check_vault(vault)?;
+        target.validate(vault)?;
+        let order = vault
+            .group_memberships
+            .iter()
+            .filter(|link| link.group_id == target.group)
+            .count() as u32;
         let mut candidate = vault.clone();
-        let record = self.record_in_group(target.name, target.description, group.id, order);
-        candidate
-            .authenticators
-            .append_items(std::iter::once(record));
+        let record = self.record(target.name, target.description, target.alias);
+        candidate.append_authenticator(record, target.group, order);
         Ok(candidate)
     }
 
-    pub fn record(&self, name: &str, description: &str) -> Authenticator {
-        self.record_in_group(
-            name,
-            description,
-            self.destination.group,
-            self.destination.sort_order,
-        )
-    }
-
-    fn record_in_group(
-        &self,
-        name: &str,
-        description: &str,
-        group: Uuid,
-        order: u32,
-    ) -> Authenticator {
+    pub fn record(&self, name: &str, description: &str, alias: &str) -> Authenticator {
         crate::AuthenticatorRecord {
             id: Uuid::new_v4(),
-            group_id: group,
-            sort_order: order,
+            alias: alias.to_owned(),
             name: name.to_owned(),
             description: description.to_owned(),
             secret: self.secret.clone(),
@@ -179,12 +147,6 @@ impl ImportPreview {
             digits: 8,
             algorithm: "SHA1".into(),
             period_secs: 30,
-            created_at_ms: LegacyField,
-            updated_at_ms: LegacyField,
-            source: LegacyField,
-            restore_code_source: LegacyField,
-            recovery_history: LegacyField,
-            legacy_metadata: LegacyField,
         }
         .into()
     }
@@ -194,40 +156,30 @@ impl ImportPreview {
 /// Editable forms keep only the preview and supply their current labels on confirmation.
 pub struct PreparedImport<'a> {
     pub preview: ImportPreview,
-    pub(crate) name: &'a str,
-    pub(crate) description: &'a str,
+    pub(crate) target: RecoveryTarget<'a>,
 }
 
 impl PreparedImport<'_> {
     pub fn candidate(&self, vault: &VaultSnapshot) -> Result<VaultSnapshot, String> {
-        self.preview.confirm(
-            vault,
-            RecoveryTarget {
-                name: self.name,
-                description: self.description,
-                group: self.preview.destination.group,
-            },
-        )
+        self.preview.confirm(vault, self.target)
     }
 
     pub fn record(&self) -> Authenticator {
-        self.preview.record(self.name, self.description)
+        self.preview
+            .record(self.target.name, self.target.description, self.target.alias)
     }
 }
 
 pub fn prepare_recovery<'a>(
     vault: &VaultSnapshot,
-    target: RecoveryTarget<'a, impl Copy + Into<ImportGroup>>,
+    target: RecoveryTarget<'a>,
     material: &RecoveryMaterial,
     secret: &Secret,
 ) -> Result<PreparedImport<'a>, String> {
     let destination = target.prepare(vault)?;
+    check_recovery(vault, secret, target.alias)?;
     let preview = destination.preview(vault, material.clone(), secret.clone())?;
-    Ok(PreparedImport {
-        preview,
-        name: target.name,
-        description: target.description,
-    })
+    Ok(PreparedImport { preview, target })
 }
 
 #[cfg(test)]

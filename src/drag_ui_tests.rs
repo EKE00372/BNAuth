@@ -1,4 +1,9 @@
 use super::*;
+use crate::test_support::{click_events, key_event, pointer_button};
+use egui::{
+    Event, Key, Modifiers,
+    PointerButton::{self, Primary, Secondary},
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Target {
@@ -7,85 +12,49 @@ enum Target {
 }
 
 fn drag_ui() -> (GroupUi, Arc<AtomicUsize>) {
-    drag_ui_with_full_group(false)
+    drag_ui_with_shared_member(false)
 }
 
-fn drag_ui_with_full_group(fill_other: bool) -> (GroupUi, Arc<AtomicUsize>) {
-    let mut ui = GroupUi::new();
+fn drag_ui_with_shared_member(shared: bool) -> (GroupUi, Arc<AtomicUsize>) {
     let mut vault = bnauth_core::VaultSnapshot::new_empty();
-    for (sort_order, name) in [(1, "Drag Target"), (2, "Other")] {
-        vault.groups.push(bnauth_core::Group {
-            id: uuid::Uuid::new_v4(),
-            name: name.into(),
-            sort_order,
-            is_ungrouped: false,
-        });
+    for name in ["Drag Target", "Other"] {
+        crate::test_support::add_group(&mut vault, name);
     }
     for (group, name, secret) in [
         (0, "Drag First", "1".repeat(40)),
         (2, "Other record", "3".repeat(40)),
         (0, "Drag Second", "2".repeat(40)),
     ] {
-        vault = bnauth_core::prepare_import(
-            &vault,
-            name,
-            "Complete note 🧪",
-            vault.groups[group].id,
-            bnauth_core::parse_manual(&secret, "", "").unwrap(),
-        )
-        .unwrap()
-        .candidate(&vault)
-        .unwrap();
+        crate::test_support::add_entry(&mut vault, group, name, "Complete note 🧪", &secret);
     }
-    if fill_other {
-        for order in 1..crate::model::MAX_GROUP_ENTRIES {
-            let mut record = vault.authenticators[1].clone();
-            record.id = uuid::Uuid::new_v4();
-            record.sort_order = order as u32;
-            vault.authenticators.push(record);
-        }
+    if shared {
+        vault.group_memberships.push(bnauth_core::GroupMembership {
+            group_id: vault.groups[2].id,
+            authenticator_id: vault.authenticators[0].id,
+            sort_order: 1,
+        });
     }
     vault.validate().unwrap();
-    ui.use_memory_vault(vault.clone());
-    let commits = Arc::new(AtomicUsize::new(0));
-    let worker_commits = commits.clone();
-    ui.app.runtime.app = bnauth_app::Application::start(Box::new(move || {
-        Ok((
-            Box::new(CountingRepository(worker_commits.clone())),
-            Some(vault.clone()),
-        ))
-    }));
-    drain_memory_app(&mut ui.app.runtime.app);
-    ui.app.dialog = None;
-    for _ in 0..6 {
+    let (mut ui, commits) = ready_with_vault(vault);
+    for _ in 0..2 {
         frame(&mut ui, Vec::new());
     }
     assert_eq!(commits.load(Ordering::Relaxed), 0);
     (ui, commits)
 }
 
-fn pointer_button(
-    pos: Pos2,
-    button: egui::PointerButton,
-    pressed: bool,
-    modifiers: egui::Modifiers,
-) -> egui::Event {
-    egui::Event::PointerButton {
-        pos,
-        button,
-        pressed,
-        modifiers,
-    }
-}
-
-fn begin_drag(ui: &mut GroupUi, button: egui::PointerButton, modifiers: egui::Modifiers) {
-    let source = ui.point("Drag First");
-    frame(ui, vec![egui::Event::PointerMoved(source)]);
-    frame(ui, vec![pointer_button(source, button, true, modifiers)]);
+fn button_frame(ui: &mut GroupUi, point: Pos2, button: PointerButton, pressed: bool) {
     frame(
         ui,
-        vec![egui::Event::PointerMoved(source + Vec2::new(20.0, 0.0))],
+        vec![pointer_button(point, button, pressed, Modifiers::NONE)],
     );
+}
+
+fn begin_drag(ui: &mut GroupUi, button: PointerButton, modifiers: Modifiers) {
+    let source = ui.point("Drag First");
+    frame(ui, vec![Event::PointerMoved(source)]);
+    frame(ui, vec![pointer_button(source, button, true, modifiers)]);
+    frame(ui, vec![Event::PointerMoved(source + Vec2::new(20.0, 0.0))]);
 }
 
 fn over_target(ui: &mut GroupUi, target: Target) -> Pos2 {
@@ -94,42 +63,48 @@ fn over_target(ui: &mut GroupUi, target: Target) -> Pos2 {
         Target::Group => ui.point("Drag Target"),
     };
     for _ in 0..2 {
-        frame(ui, vec![egui::Event::PointerMoved(point)]);
+        frame(ui, vec![Event::PointerMoved(point)]);
     }
     point
 }
 
-fn assert_saved_once(
+fn reject_tab_drop(ui: &mut GroupUi, label: &str) {
+    begin_drag(ui, Primary, Modifiers::NONE);
+    let point = ui.point(label);
+    let cursor = frame(ui, vec![Event::PointerMoved(point)]);
+    assert_eq!(cursor, egui::CursorIcon::NoDrop);
+    assert!(ui.app.drop.is_none());
+    button_frame(ui, point, Primary, false);
+}
+
+fn finish_drag_and_assert_saved_once(
     ui: &mut GroupUi,
     commits: &AtomicUsize,
     before: &bnauth_core::VaultSnapshot,
     target: Target,
 ) {
+    let point = over_target(ui, target);
+    button_frame(ui, point, Primary, false);
     // Let the real runtime receive the worker result and apply the saved model.
     wait_runtime(ui);
     for _ in 0..4 {
         frame(ui, Vec::new());
     }
-    let saved = ui.app.runtime.app.current.as_deref().unwrap();
+    let saved = ui.current();
     let mut expected = before.clone();
     expected.revision += 1;
-    expected.authenticators[2].sort_order = 0;
+    expected.group_memberships[2].sort_order = 0;
     let source_names: &[&str] = match target {
         Target::Reorder => {
-            expected.authenticators[0].sort_order = 1;
+            expected.group_memberships[0].sort_order = 1;
             &["Drag Second", "Drag First"]
         }
         Target::Group => {
-            expected.authenticators[0].group_id = before.groups[1].id;
+            expected.group_memberships[0].group_id = before.groups[1].id;
             &["Drag Second"]
         }
     };
     assert_eq!(saved, &expected, "{target:?}: wrong persisted snapshot");
-    assert!(std::ptr::eq(&*saved.groups, &*before.groups));
-    assert!(std::ptr::eq(
-        &*saved.authenticators[1],
-        &*before.authenticators[1],
-    ));
     let reopened = crate::model::VaultModel::from_snapshot(saved);
     for model in [&ui.app.model, &reopened] {
         let names: Vec<_> = model
@@ -150,24 +125,12 @@ fn assert_saved_once(
 fn secondary_drag_never_reorders_moves_or_saves() {
     for target in [Target::Reorder, Target::Group] {
         let (mut ui, commits) = drag_ui();
-        let before = ui.app.runtime.app.current.as_deref().unwrap().clone();
+        let before = ui.current().clone();
         let token = ui.app.model.change_token();
-        begin_drag(
-            &mut ui,
-            egui::PointerButton::Secondary,
-            egui::Modifiers::NONE,
-        );
+        begin_drag(&mut ui, Secondary, Modifiers::NONE);
         let point = over_target(&mut ui, target);
         assert!(ui.app.dragging.is_none(), "{target:?}");
-        frame(
-            &mut ui,
-            vec![pointer_button(
-                point,
-                egui::PointerButton::Secondary,
-                false,
-                egui::Modifiers::NONE,
-            )],
-        );
+        button_frame(&mut ui, point, Secondary, false);
         assert!(ui.app.dragging.is_none());
         assert!(ui.app.drag_origin.is_none());
         assert_no_writes(&mut ui, &commits, &before, token);
@@ -178,39 +141,21 @@ fn secondary_drag_never_reorders_moves_or_saves() {
 fn primary_held_on_blank_does_not_authorize_secondary_drag_and_next_primary_drag_saves_once() {
     for target in [Target::Reorder, Target::Group] {
         let (mut ui, commits) = drag_ui();
-        let before = ui.app.runtime.app.current.as_deref().unwrap().clone();
+        let before = ui.current().clone();
         let token = ui.app.model.change_token();
         // Start on the unused footer gap, outside row, scrollbar and resize
         // hit regions. The primary press therefore owns no data row.
         let footer = ui.point("總共 3 個，本組 2 個");
         let blank = Pos2::new(250.0, footer.y);
-        frame(&mut ui, vec![egui::Event::PointerMoved(blank)]);
-        frame(
-            &mut ui,
-            vec![pointer_button(
-                blank,
-                egui::PointerButton::Primary,
-                true,
-                egui::Modifiers::NONE,
-            )],
-        );
+        frame(&mut ui, vec![Event::PointerMoved(blank)]);
+        button_frame(&mut ui, blank, Primary, true);
         assert!(ui.app.dragging.is_none());
-        begin_drag(
-            &mut ui,
-            egui::PointerButton::Secondary,
-            egui::Modifiers::NONE,
-        );
+        begin_drag(&mut ui, Secondary, Modifiers::NONE);
         let point = over_target(&mut ui, target);
-        assert!(
-            ui.ctx
-                .input(|input| input.pointer.button_down(egui::PointerButton::Primary))
-        );
+        assert!(ui.ctx.input(|input| input.pointer.button_down(Primary)));
         assert!(ui.app.dragging.is_none(), "{target:?}: wrong press origin");
-        for button in [egui::PointerButton::Secondary, egui::PointerButton::Primary] {
-            frame(
-                &mut ui,
-                vec![pointer_button(point, button, false, egui::Modifiers::NONE)],
-            );
+        for button in [Secondary, Primary] {
+            button_frame(&mut ui, point, button, false);
             assert!(ui.app.dragging.is_none());
             assert!(ui.app.drag_origin.is_none());
         }
@@ -218,18 +163,8 @@ fn primary_held_on_blank_does_not_authorize_secondary_drag_and_next_primary_drag
 
         // A fresh primary press on the row must establish a new source after
         // the rejected gesture, without retaining or blocking its old state.
-        begin_drag(&mut ui, egui::PointerButton::Primary, egui::Modifiers::NONE);
-        let point = over_target(&mut ui, target);
-        frame(
-            &mut ui,
-            vec![pointer_button(
-                point,
-                egui::PointerButton::Primary,
-                false,
-                egui::Modifiers::NONE,
-            )],
-        );
-        assert_saved_once(&mut ui, &commits, &before, target);
+        begin_drag(&mut ui, Primary, Modifiers::NONE);
+        finish_drag_and_assert_saved_once(&mut ui, &commits, &before, target);
     }
 }
 
@@ -237,102 +172,119 @@ fn primary_held_on_blank_does_not_authorize_secondary_drag_and_next_primary_drag
 fn secondary_release_during_primary_drag_waits_for_primary_and_saves_once() {
     for target in [Target::Reorder, Target::Group] {
         let (mut ui, commits) = drag_ui();
-        let before = ui.app.runtime.app.current.as_deref().unwrap().clone();
+        let before = ui.current().clone();
         let token = ui.app.model.change_token();
-        let first = ui.app.model.entries[0].id;
-        begin_drag(&mut ui, egui::PointerButton::Primary, egui::Modifiers::NONE);
+        let first = before.authenticators[0].id;
+        begin_drag(&mut ui, Primary, Modifiers::NONE);
         // Tap the secondary button over a row, then continue the left drag.
         // A tab's deliberate right-click context menu is a separate interaction.
         let point = over_target(&mut ui, Target::Reorder);
-        assert_eq!(ui.app.dragged_entry().map(|entry| entry.id), Some(first));
-        for pressed in [true, false] {
-            frame(
-                &mut ui,
-                vec![pointer_button(
-                    point,
-                    egui::PointerButton::Secondary,
-                    pressed,
-                    egui::Modifiers::NONE,
-                )],
-            );
-        }
-        assert!(
-            ui.ctx
-                .input(|input| input.pointer.button_down(egui::PointerButton::Primary))
-        );
         assert_eq!(
-            ui.app.dragged_entry().map(|entry| entry.id),
+            ui.app.dragged_entry().map(|entry| entry.record.id),
+            Some(first)
+        );
+        for pressed in [true, false] {
+            button_frame(&mut ui, point, Secondary, pressed);
+        }
+        assert!(ui.ctx.input(|input| input.pointer.button_down(Primary)));
+        assert_eq!(
+            ui.app.dragged_entry().map(|entry| entry.record.id),
             Some(first),
             "{target:?}: premature drop"
         );
         assert_no_writes(&mut ui, &commits, &before, token);
-        let point = over_target(&mut ui, target);
-        frame(
-            &mut ui,
-            vec![pointer_button(
-                point,
-                egui::PointerButton::Primary,
-                false,
-                egui::Modifiers::NONE,
-            )],
-        );
-        assert_saved_once(&mut ui, &commits, &before, target);
+        finish_drag_and_assert_saved_once(&mut ui, &commits, &before, target);
     }
 }
 
 #[test]
 fn primary_drag_reorder_and_group_drop_save_once() {
     for target in [Target::Reorder, Target::Group] {
-        let (mut ui, commits) = drag_ui_with_full_group(matches!(target, Target::Group));
-        let before = ui.app.runtime.app.current.as_deref().unwrap().clone();
+        let (mut ui, commits) = drag_ui_with_shared_member(true);
+        let before = ui.current().clone();
         if matches!(target, Target::Group) {
             let token = ui.app.model.change_token();
-            begin_drag(&mut ui, egui::PointerButton::Primary, egui::Modifiers::NONE);
-            let full = ui.point("Other");
-            let cursor = frame(&mut ui, vec![egui::Event::PointerMoved(full)]);
-            assert_eq!(cursor, egui::CursorIcon::NoDrop);
-            assert!(ui.app.drop.is_none());
-            frame(
-                &mut ui,
-                vec![pointer_button(
-                    full,
-                    egui::PointerButton::Primary,
-                    false,
-                    egui::Modifiers::NONE,
-                )],
-            );
+            reject_tab_drop(&mut ui, "Other");
             assert_no_writes(&mut ui, &commits, &before, token);
         }
-        begin_drag(&mut ui, egui::PointerButton::Primary, egui::Modifiers::NONE);
-        let point = over_target(&mut ui, target);
-        frame(
-            &mut ui,
-            vec![pointer_button(
-                point,
-                egui::PointerButton::Primary,
-                false,
-                egui::Modifiers::NONE,
-            )],
+        begin_drag(&mut ui, Primary, Modifiers::NONE);
+        finish_drag_and_assert_saved_once(&mut ui, &commits, &before, target);
+    }
+}
+
+#[test]
+fn delete_on_mouse_release_cannot_reuse_selection_after_move() {
+    let delete = |pressed| key_event(Key::Delete, pressed, Modifiers::NONE);
+    for action in ["移動至分組", "移動", "拖曳"] {
+        let (mut ui, commits) = drag_ui_with_shared_member(true);
+        click_label(&mut ui, "全選");
+        assert_eq!(ui.app.selected.len(), 2);
+        let target = if action == "拖曳" {
+            begin_drag(&mut ui, Primary, Modifiers::NONE);
+            over_target(&mut ui, Target::Group)
+        } else {
+            if action == "移動" {
+                click_label(&mut ui, "移動");
+            } else {
+                let more = Pos2::new(WINDOW_SIZE.x - 36.0, ui.point("Drag First").y + 29.0);
+                click(&mut ui, more);
+                let menu = ui.point(action);
+                frame(&mut ui, vec![Event::PointerMoved(menu)]);
+                frame(&mut ui, vec![]);
+            }
+            let pos = ui.point("Drag Target    0");
+            frame(&mut ui, click_events(pos, Primary, true));
+            pos
+        };
+        let release = pointer_button(target, Primary, false, Modifiers::NONE);
+        frame(&mut ui, vec![release, delete(true)]);
+        wait_runtime(&mut ui);
+        frame(&mut ui, vec![delete(false)]);
+        assert!(ui.app.dialog.is_none(), "{action}");
+        assert_eq!(commits.load(Ordering::Relaxed), 1, "{action}");
+        assert_eq!(ui.app.model.group_count(ui.app.model.groups[2].id), 2);
+        assert!(ui.app.selected.is_empty(), "{action}");
+        assert_eq!(
+            ui.app.model.group_count(ui.app.model.groups[1].id),
+            if action == "移動" { 2 } else { 1 }
         );
-        assert_saved_once(&mut ui, &commits, &before, target);
+    }
+}
+
+#[test]
+fn search_disables_drag_reorder_and_tab_drop_for_shared_records() {
+    let (mut ui, commits) = drag_ui_with_shared_member(true);
+    let before = ui.current().clone();
+    let token = ui.app.model.change_token();
+    click_label(&mut ui, "根據名稱查找");
+    frame(&mut ui, vec![Event::Text("drag".into())]);
+    assert_eq!(ui.app.visible_ids().len(), 2);
+    for target in [Target::Reorder, Target::Group] {
+        begin_drag(&mut ui, Primary, Modifiers::NONE);
+        let point = over_target(&mut ui, target);
+        assert!(ui.app.drag_origin.is_none());
+        assert!(ui.app.dragging.is_none());
+        assert!(ui.app.drop.is_none());
+        button_frame(&mut ui, point, Primary, false);
+        assert_no_writes(&mut ui, &commits, &before, token);
     }
 }
 
 #[test]
 fn ctrl_click_toggles_selection_and_ctrl_drag_never_saves() {
     let (mut ui, commits) = drag_ui();
-    let before = ui.app.runtime.app.current.as_deref().unwrap().clone();
+    let before = ui.current().clone();
     let token = ui.app.model.change_token();
     let rows = ui.app.model.filtered(ui.app.group, "", false);
     let [first, second] = rows[..] else {
         panic!("expected both drag rows in the source group");
     };
-    let ctrl = egui::Modifiers {
+    let ctrl = Modifiers {
         ctrl: true,
         command: true,
         ..Default::default()
     };
-    frame(&mut ui, vec![egui::Event::ModifiersChanged(ctrl)]);
+    frame(&mut ui, vec![Event::ModifiersChanged(ctrl)]);
     // Toggle first on, second on, then first off and back on with real Ctrl-clicks.
     for (label, selected) in [
         ("Drag First", BTreeSet::from([first])),
@@ -345,30 +297,19 @@ fn ctrl_click_toggles_selection_and_ctrl_drag_never_saves() {
             frame(
                 &mut ui,
                 vec![
-                    egui::Event::PointerMoved(point),
-                    pointer_button(point, egui::PointerButton::Primary, pressed, ctrl),
+                    Event::PointerMoved(point),
+                    pointer_button(point, Primary, pressed, ctrl),
                 ],
             );
         }
-        assert_eq!(*ui.app.selected, selected);
+        assert_eq!(ui.app.selected, selected);
     }
-    begin_drag(&mut ui, egui::PointerButton::Primary, ctrl);
+    begin_drag(&mut ui, Primary, ctrl);
     let point = over_target(&mut ui, Target::Reorder);
     assert!(ui.app.dragging.is_none());
-    frame(
-        &mut ui,
-        vec![pointer_button(
-            point,
-            egui::PointerButton::Primary,
-            false,
-            ctrl,
-        )],
-    );
-    frame(
-        &mut ui,
-        vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
-    );
-    assert_eq!(*ui.app.selected, BTreeSet::from([first, second]));
+    frame(&mut ui, vec![pointer_button(point, Primary, false, ctrl)]);
+    frame(&mut ui, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!(ui.app.selected, BTreeSet::from([first, second]));
     assert!(ui.app.drag_origin.is_none());
     assert_no_writes(&mut ui, &commits, &before, token);
 }
@@ -377,24 +318,19 @@ fn ctrl_click_toggles_selection_and_ctrl_drag_never_saves() {
 fn escape_cancels_primary_drag_and_release_never_saves() {
     for target in [Target::Reorder, Target::Group] {
         let (mut ui, commits) = drag_ui();
-        let before = ui.app.runtime.app.current.as_deref().unwrap().clone();
+        let before = ui.current().clone();
         let token = ui.app.model.change_token();
-        begin_drag(&mut ui, egui::PointerButton::Primary, egui::Modifiers::NONE);
+        click_label(&mut ui, "Drag Second");
+        let selected = ui.app.visible_ids()[1];
+        begin_drag(&mut ui, Primary, Modifiers::NONE);
         let point = over_target(&mut ui, target);
         assert!(ui.app.dragging.is_some());
-        edit_key(&mut ui, egui::Key::Escape, false);
+        edit_key(&mut ui, Key::Escape, false);
+        assert_eq!(ui.app.selected, BTreeSet::from([selected]));
         assert!(ui.app.dragging.is_none());
         assert!(ui.app.drag_origin.is_none());
         assert!(ui.app.drop.is_none());
-        frame(
-            &mut ui,
-            vec![pointer_button(
-                point,
-                egui::PointerButton::Primary,
-                false,
-                egui::Modifiers::NONE,
-            )],
-        );
+        button_frame(&mut ui, point, Primary, false);
         assert_no_writes(&mut ui, &commits, &before, token);
     }
 }

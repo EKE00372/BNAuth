@@ -53,7 +53,7 @@ impl WindowChrome {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) -> std::sync::Arc<egui::Galley> {
+    pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let app_icon = self
             .app_icon
@@ -148,8 +148,7 @@ impl WindowChrome {
                     Pos2::new(icon_rect.right() + 8.0, title.center().y),
                     title_text.size(),
                 );
-                ui.painter()
-                    .galley(text_rect.min, title_text.clone(), FOREGROUND);
+                ui.painter().galley(text_rect.min, title_text, FOREGROUND);
                 for (index, control) in controls.into_iter().enumerate() {
                     let rect = Rect::from_min_size(
                         Pos2::new(controls_left + index as f32 * BUTTON_WIDTH, title.top()),
@@ -202,7 +201,6 @@ impl WindowChrome {
         if !maximized {
             self.resize_edges(&ctx, window, primary_press);
         }
-        title_text
     }
 
     fn native_drag_started(

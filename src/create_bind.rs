@@ -3,7 +3,7 @@ use crate::otp_cache::PreviewCode;
 use bnauth_adapters::create_bind::{
     CreateBindFailure, CreatedAuthenticator, SessionToken, parse_login_url,
 };
-use bnauth_core::{ErrorCode, ImportPreview, RecoveryDestination, RecoveryTarget};
+use bnauth_core::{ErrorCode, ImportPreview, RecoveryDestination};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use zeroize::Zeroizing;
 
@@ -17,14 +17,8 @@ pub(super) const BINDING_UNCONFIRMED_NOTICE: &str = "無法確認是否綁定成
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 pub(super) type Reply = Result<CreatedAuthenticator, CreateBindFailure>;
 #[cfg(test)]
-type Dispatch = Box<dyn Fn(&SessionToken, Instant) -> Result<Receiver<Reply>, &'static str>>;
-
-#[derive(Default)]
-pub(crate) struct Creation {
-    #[cfg(test)]
-    pub(super) dispatch: Option<Dispatch>,
-    work: Option<Work>,
-}
+pub(crate) type Dispatch =
+    Box<dyn Fn(&SessionToken, Instant) -> Result<Receiver<Reply>, &'static str>>;
 
 enum Work {
     Waiting {
@@ -38,23 +32,22 @@ struct Received {
     authenticator: CreatedAuthenticator,
     preview: Result<ImportPreview, String>,
     code: PreviewCode,
+    abandon_confirmation: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Form {
     url: Zeroizing<String>,
     invalid_url: bool,
-    name: String,
-    description: String,
-    invalid_name: bool,
-    group: u64,
-    error: String,
-    request_failure: Option<CreateBindFailure>,
-    abandon_confirmation: bool,
+    fields: EntryFields,
+    group: Uuid,
+    work: Option<Work>,
+    pub(super) error: String,
+    pub(super) request_failure: Option<CreateBindFailure>,
 }
 
-impl Creation {
-    pub(crate) fn in_progress(&self) -> bool {
+impl Form {
+    pub(super) fn in_progress(&self) -> bool {
         self.work.is_some()
     }
 
@@ -62,8 +55,94 @@ impl Creation {
         matches!(self.work, Some(Work::Waiting { .. }))
     }
 
-    pub(super) fn clear(&mut self) {
-        self.work = None;
+    // Keep the receiver until the binding result arrives, then require an explicit discard.
+    pub(super) fn request_close(&mut self) -> bool {
+        if let Some(Work::Received(received)) = &mut self.work {
+            received.abandon_confirmation = true;
+        }
+        !self.in_progress()
+    }
+
+    pub(super) fn start(
+        &mut self,
+        runtime: &crate::runtime::RuntimeState,
+        model: &VaultModel,
+        token: SessionToken,
+        destination: RecoveryDestination,
+    ) -> Result<(), String> {
+        if runtime.close_requested || self.in_progress() {
+            return Err("請先完成目前的建立並綁定工作。".into());
+        }
+        let vault = runtime.vault_for_add()?;
+        destination.check_vault(vault)?;
+        let projected = runtime
+            .pending_clock_record
+            .as_ref()
+            .map(|clock| vault.with_battlenet_clock(Some(clock.clone())));
+        bnauth_adapters::native::check_binding_size(
+            projected.as_ref().unwrap_or(vault),
+            &self.fields.name,
+            &self.fields.description,
+            &self.fields.alias,
+            model.max_append_order(),
+        )?;
+        let deadline = Instant::now() + REQUEST_LIMIT;
+        #[cfg(not(test))]
+        let reply = start_battle_net_creation(&runtime.ui_ctx, token, deadline)?;
+        #[cfg(test)]
+        let reply = runtime
+            .bind_dispatch
+            .as_ref()
+            .ok_or("測試未設定人工建立回覆。")?(&token, deadline)?;
+        self.work = Some(Work::Waiting { reply, destination });
+        Ok(())
+    }
+
+    pub(super) fn poll(&mut self, runtime: &crate::runtime::RuntimeState, ctx: &egui::Context) {
+        let Some(Work::Waiting { reply, .. }) = &self.work else {
+            return;
+        };
+        let reply = match reply.try_recv() {
+            Ok(reply) => reply,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(CreateBindFailure::Uncertain(
+                ErrorCode::ConnectionFailed.notice().to_string(),
+            )),
+        };
+        let Some(Work::Waiting { destination, .. }) = self.work.take() else {
+            unreachable!("polled a waiting creation");
+        };
+        if !matches!(reply, Err(CreateBindFailure::NotSent(_))) {
+            self.url = Zeroizing::new(String::new());
+            DialogEditor::CreateBindUrl.reset(ctx);
+        }
+        match reply {
+            Ok(authenticator) => {
+                let preview = runtime
+                    .app
+                    .current
+                    .as_deref()
+                    .ok_or_else(|| "資料檔尚未開啟。".to_owned())
+                    .and_then(|vault| {
+                        destination.preview(
+                            vault,
+                            authenticator.material.clone(),
+                            authenticator.secret.clone(),
+                        )
+                    });
+                self.work = Some(Work::Received(Box::new(Received {
+                    authenticator,
+                    preview,
+                    code: PreviewCode::default(),
+                    abandon_confirmation: false,
+                })));
+                self.request_failure = None;
+            }
+            Err(error) => {
+                self.error.clear();
+                self.request_failure = Some(error);
+            }
+        }
     }
 }
 
@@ -78,65 +157,41 @@ impl BnAuthApp {
         );
     }
 
-    // The POST binds the account before it returns the credentials. Keep its
-    // receiver alive until it finishes, including when the main window closes.
-    pub(super) fn request_close_create_bind(&mut self, form: &mut Form) -> bool {
-        match self.runtime.create_bind.work {
-            Some(Work::Waiting { .. }) => false,
-            Some(Work::Received(_)) => {
-                form.abandon_confirmation = true;
-                false
-            }
-            None => true,
-        }
-    }
-
     pub(super) fn create_bind_dialog(&mut self, ui: &mut egui::Ui, form: &mut Form) -> bool {
-        if form.abandon_confirmation {
+        if let Some(Work::Received(received)) = &mut form.work
+            && received.abandon_confirmation
+        {
             ui.label("驗證器已綁定至 Battle.net，但尚未保存密鑰。放棄只會清除本機結果，帳號仍維持綁定。請先保存或複製驗證器資料。");
-            self.copy_created_authenticator(ui);
+            if ui.button("複製驗證器資料").clicked() {
+                let created = &received.authenticator;
+                let text = Zeroizing::new(format!(
+                    "密鑰：{}\n序號：{}\n還原碼：{}",
+                    created.secret.hex(),
+                    bnauth_core::display_serial(created.material.serial()),
+                    created.material.restore_code(),
+                ));
+                ui.ctx().copy_text(text.to_string());
+            }
             let (abandon, back) = app_runtime::ActionButtons::Abandon.show_row(ui, true, |_| {});
-            if back {
-                form.abandon_confirmation = false;
-            }
-            if abandon {
-                self.runtime.create_bind.clear();
-                return false;
-            }
-            return true;
+            received.abandon_confirmation = !back;
+            return !abandon;
         }
-        let received = matches!(self.runtime.create_bind.work, Some(Work::Received(_)));
-        let waiting = self.runtime.create_bind.waiting();
+        let received = matches!(form.work, Some(Work::Received(_)));
+        let waiting = form.waiting();
         let needs_restart = matches!(
             form.request_failure,
             Some(CreateBindFailure::Uncertain(_) | CreateBindFailure::AccountSetupRequired(_))
         );
         let editable = !waiting && !self.runtime.close_requested;
         let metadata_editable = editable && !received && !needs_restart;
-        let has_destination =
-            app_runtime::select_available_recovery_group(&self.model, &mut form.group);
         if !received && !needs_restart {
             ui.colored_label(RED, "建立前請先在 Battle.net 綁定手機號碼並完成簡訊驗證。");
             ui.add_space(10.0);
         }
         let (name, note) = ui
-            .add_enabled_ui(metadata_editable, |ui| {
-                limited_edit::name_and_note(
-                    ui,
-                    (&mut form.name, DialogEditor::CreateBindName.id()),
-                    (
-                        &mut form.description,
-                        DialogEditor::CreateBindDescription.id(),
-                    ),
-                    None,
-                )
-            })
+            .add_enabled_ui(metadata_editable, |ui| form.fields.show(ui, None))
             .inner;
-        let metadata_changed = name.changed() || note.changed();
-        if name.changed() {
-            form.invalid_name = false;
-        }
-        if metadata_changed {
+        if name.changed() || note.changed() {
             form.error.clear();
             if matches!(form.request_failure, Some(CreateBindFailure::NotSent(_))) {
                 form.request_failure = None;
@@ -188,25 +243,34 @@ impl BnAuthApp {
         } else {
             let (submit, _) = app_runtime::ActionButtons::Single(TITLE).show_row(
                 ui,
-                editable && has_destination && self.runtime.app.repository_state.allows_writes(),
-                |ui| {
-                    if !has_destination {
-                        ui.label(app_runtime::NO_AVAILABLE_RECOVERY_GROUP);
-                    }
-                },
+                editable && self.runtime.vault_for_add().is_ok(),
+                |_| {},
             );
             if submit {
                 form.request_failure = None;
-                form.invalid_name = form.name.trim().is_empty();
+                let target = form.fields.add_target(&self.model, form.group);
                 match parse_login_url(&form.url) {
                     Ok(token) => {
                         form.invalid_url = false;
                         form.error.clear();
-                        if !form.invalid_name {
-                            form.request_failure = self
-                                .start_create_bind(form, token)
-                                .err()
-                                .map(CreateBindFailure::NotSent);
+                        let destination = target
+                            .and_then(|target| target.prepare(self.runtime.vault_for_add()?));
+                        if !form.fields.invalid() {
+                            match destination {
+                                Err(error) => form.error = error,
+                                Ok(destination) => {
+                                    if let Err(error) =
+                                        form.start(&self.runtime, &self.model, token, destination)
+                                    {
+                                        if ErrorCode::FileTooLarge.matches_message(&error) {
+                                            form.error = error;
+                                        } else {
+                                            form.request_failure =
+                                                Some(CreateBindFailure::NotSent(error));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(error) => {
@@ -217,7 +281,10 @@ impl BnAuthApp {
             }
             show_invalid_fields(
                 ui,
-                [(form.invalid_name, &name), (form.invalid_url, &field)],
+                [
+                    (form.fields.invalid_name, &name),
+                    (form.invalid_url, &field),
+                ],
                 submit,
             );
         }
@@ -230,140 +297,13 @@ impl BnAuthApp {
         true
     }
 
-    fn start_create_bind(&mut self, form: &Form, token: SessionToken) -> Result<(), String> {
-        let runtime = &mut self.runtime;
-        if runtime.close_requested || runtime.create_bind.in_progress() {
-            return Err("請先完成目前的建立並綁定工作。".into());
-        }
-        if !runtime.app.repository_state.allows_writes() {
-            return Err(bnauth_core::READ_ONLY_UPDATE_NOTICE.into());
-        }
-        if runtime.app.phase != bnauth_app::Phase::Ready
-            || runtime.app.saving
-            || runtime.app.cleaning
-            || runtime.app.has_pending()
-            || runtime.app.warning.is_some()
-        {
-            return Err("請先確認資料檔可保存。".into());
-        }
-        let vault = runtime.app.current.as_ref().ok_or("資料檔尚未開啟。")?;
-        let group = self
-            .model
-            .import_group(form.group)
-            .ok_or("分組已不存在。")?;
-        // Check the supplied labels and capacity before binding the account.
-        let destination = RecoveryTarget {
-            group,
-            name: &form.name,
-            description: &form.description,
-        }
-        .prepare(vault)?;
-        let deadline = Instant::now() + REQUEST_LIMIT;
-        #[cfg(not(test))]
-        let reply = start_battle_net_creation(&runtime.ui_ctx, token, deadline)?;
-        #[cfg(test)]
-        let reply = runtime
-            .create_bind
-            .dispatch
-            .as_ref()
-            .ok_or("測試未設定人工建立回覆。")?(&token, deadline)?;
-        runtime.create_bind.work = Some(Work::Waiting { reply, destination });
-        Ok(())
-    }
-
-    pub(super) fn poll_create_bind(&mut self, ctx: &egui::Context) -> bool {
-        let Some(Work::Waiting {
-            reply: receiver, ..
-        }) = &self.runtime.create_bind.work
-        else {
-            return false;
-        };
-        let reply = match receiver.try_recv() {
-            Ok(reply) => reply,
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err(CreateBindFailure::Uncertain(
-                ErrorCode::ConnectionFailed.notice().to_string(),
-            )),
-        };
-        let Some(Work::Waiting { destination, .. }) = self.runtime.create_bind.work.take() else {
-            unreachable!("polled a waiting creation");
-        };
-        self.runtime.create_bind.work = match reply {
-            Ok(authenticator) => {
-                let preview = self
-                    .runtime
-                    .app
-                    .current
-                    .as_deref()
-                    .ok_or_else(|| "資料檔尚未開啟。".to_owned())
-                    .and_then(|vault| {
-                        destination.preview(
-                            vault,
-                            authenticator.material.clone(),
-                            authenticator.secret.clone(),
-                        )
-                    });
-                Some(Work::Received(Box::new(Received {
-                    authenticator,
-                    preview,
-                    code: PreviewCode::default(),
-                })))
-            }
-            Err(error) => {
-                if let Some(Dialog::CreateBind(form)) = &mut self.dialog {
-                    if matches!(
-                        error,
-                        CreateBindFailure::Uncertain(_)
-                            | CreateBindFailure::AccountSetupRequired(_)
-                    ) {
-                        form.url = Zeroizing::new(String::new());
-                        DialogEditor::CreateBindUrl.reset(ctx);
-                    }
-                    form.error.clear();
-                    form.request_failure = Some(error);
-                } else {
-                    let mut message = error.message().to_owned();
-                    if let Some(notice) = failure_notice(&error) {
-                        message.push('\n');
-                        message.push_str(notice);
-                    }
-                    self.warn(message);
-                }
-                None
-            }
-        };
-        if let Some(Dialog::CreateBind(form)) = &mut self.dialog
-            && self.runtime.create_bind.in_progress()
-        {
-            form.url = Zeroizing::new(String::new());
-            form.request_failure = None;
-            DialogEditor::CreateBindUrl.reset(ctx);
-        }
-        true
-    }
-
-    fn copy_created_authenticator(&self, ui: &mut egui::Ui) {
-        if ui.button("複製驗證器資料").clicked()
-            && let Some(Work::Received(received)) = &self.runtime.create_bind.work
-        {
-            let created = &received.authenticator;
-            let text = Zeroizing::new(format!(
-                "密鑰：{}\n序號：{}\n還原碼：{}",
-                created.secret.hex(),
-                bnauth_core::display_serial(created.material.serial()),
-                created.material.restore_code(),
-            ));
-            ui.ctx().copy_text(text.to_string());
-        }
-    }
-
     fn created_authenticator_dialog(
         &mut self,
         ui: &mut egui::Ui,
         form: &mut Form,
         name: &egui::Response,
     ) -> bool {
-        let Some(Work::Received(received)) = &mut self.runtime.create_bind.work else {
+        let Some(Work::Received(received)) = &mut form.work else {
             return true;
         };
         ui.horizontal(|ui| {
@@ -376,93 +316,44 @@ impl BnAuthApp {
             ui.label("還原碼");
             ui.label(received.authenticator.material.restore_code());
         });
-        let now_ms = self.runtime.frame_time;
-        Self::show_preview_code(
-            ui,
-            received.code.at(&received.authenticator.secret, now_ms),
-            now_ms,
-        );
+        self.show_preview_code(ui, &mut received.code, &received.authenticator.secret);
         ui.label(SUCCESS_NOTICE);
-        if let Ok(preview) = &received.preview {
-            app_runtime::show_duplicate_hint(ui, &preview.matches);
-        }
         let previous_group = form.group;
-        let app = &self.runtime.app;
-        let available = app.phase == bnauth_app::Phase::Ready
-            && !app.saving
-            && !app.cleaning
-            && !app.has_pending()
-            && app.warning.is_none()
-            && app.repository_state.allows_writes()
-            && !self.runtime.close_requested;
-        let (save, _) = app_runtime::recovery_footer(
+        let (save, _) = self.recovery_footer(
             ui,
-            &self.model,
             "保存至",
             &mut form.group,
             app_runtime::ActionButtons::Single("確認"),
-            available,
         );
         if previous_group != form.group {
             form.error.clear();
         }
         if save {
-            form.invalid_name = form.name.trim().is_empty();
-        }
-        let invalid = show_invalid_fields(ui, [(form.invalid_name, name)], save);
-        if save && !invalid {
-            form.error = self
-                .save_created_authenticator(form)
-                .err()
-                .unwrap_or_default();
-            if !self.runtime.create_bind.in_progress() {
-                return false;
+            let result = received
+                .preview
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|preview| {
+                    self.confirm_add(
+                        &mut form.fields,
+                        form.group,
+                        preview,
+                        crate::runtime::PendingImport::Created,
+                    )
+                });
+            match result {
+                Ok(()) => return false,
+                Err(error) => form.error = error,
             }
         }
-        if !form.error.is_empty() {
+        let invalid = show_invalid_fields(ui, [(form.fields.invalid_name, name)], save);
+        if !invalid && !form.error.is_empty() {
             let error = ui.colored_label(RED, &form.error);
-            if save && !invalid {
+            if save {
                 error.scroll_to_me(None);
             }
         }
         true
-    }
-
-    fn save_created_authenticator(&mut self, form: &Form) -> Result<(), String> {
-        let Some(Work::Received(received)) = &self.runtime.create_bind.work else {
-            return Ok(());
-        };
-        let vault = self
-            .runtime
-            .app
-            .current
-            .as_ref()
-            .ok_or("資料檔尚未開啟。")?;
-        let group = self
-            .model
-            .import_group(form.group)
-            .ok_or("分組已不存在。")?;
-        let preview = received.preview.as_ref().map_err(Clone::clone)?;
-        let candidate = preview.confirm(
-            vault,
-            RecoveryTarget {
-                group,
-                name: &form.name,
-                description: &form.description,
-            },
-        )?;
-        let result = self
-            .runtime
-            .commit_with_pending_clock(candidate, Some(crate::runtime::PendingImport::Created));
-        if self.runtime.app.has_pending() {
-            self.runtime.app.error = result.err();
-            // The common pending snapshot now owns the credentials. Retry only
-            // writes that snapshot; discard drops it without rebinding the account.
-            self.runtime.create_bind.clear();
-            Ok(())
-        } else {
-            result
-        }
     }
 }
 

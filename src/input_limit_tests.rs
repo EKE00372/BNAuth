@@ -8,56 +8,18 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-const WINDOW_SIZE: Vec2 = Vec2::new(400.0, 892.0);
+const WINDOW_SIZE: Vec2 = MINIMUM_SIZE;
 const INPUT_CHAR_LIMIT: usize = 256;
 
-struct CountingRepository(Arc<AtomicUsize>);
-
-impl bnauth_app::Repository for CountingRepository {
-    fn commit(
-        &mut self,
-        candidate: &bnauth_core::VaultSnapshot,
-    ) -> Result<bnauth_app::CommitOutcome, String> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        candidate.validate()?;
-        let mut snapshot = candidate.clone();
-        snapshot.revision += 1;
-        Ok(bnauth_app::CommitOutcome {
-            snapshot,
-            warning: None,
-        })
-    }
-
-    fn retry_cleanup(&mut self) -> Result<(), String> {
-        Ok(())
-    }
+fn ready_ui(name: &str, description: &str) -> (GroupUi, Arc<AtomicUsize>) {
+    let mut vault = bnauth_core::VaultSnapshot::new_empty();
+    crate::test_support::add_entry(&mut vault, 0, name, description, &"11".repeat(20));
+    ready_with_vault(vault)
 }
 
-fn ready_ui(name: &str, description: &str) -> (GroupUi, Arc<AtomicUsize>) {
+fn ready_with_vault(vault: bnauth_core::VaultSnapshot) -> (GroupUi, Arc<AtomicUsize>) {
     let mut ui = GroupUi::new();
-    let mut vault = bnauth_core::VaultSnapshot::new_empty();
-    let material =
-        bnauth_core::parse_manual("1111111111111111111111111111111111111111", "", "").unwrap();
-    vault = bnauth_core::prepare_import(
-        &vault,
-        name,
-        description,
-        vault.ungrouped_id().unwrap(),
-        material,
-    )
-    .unwrap()
-    .candidate(&vault)
-    .unwrap();
-    ui.use_memory_vault(vault.clone());
-    let commits = Arc::new(AtomicUsize::new(0));
-    let repository_commits = commits.clone();
-    ui.app.runtime.app = bnauth_app::Application::start(Box::new(move || {
-        Ok((
-            Box::new(CountingRepository(repository_commits.clone())),
-            Some(vault.clone()),
-        ))
-    }));
-    drain_memory_app(&mut ui.app.runtime.app);
+    let commits = ui.use_memory_vault(vault);
     ui.app.dialog = None;
     for _ in 0..4 {
         frame(&mut ui, Vec::new());
@@ -66,46 +28,18 @@ fn ready_ui(name: &str, description: &str) -> (GroupUi, Arc<AtomicUsize>) {
 }
 
 // Exercise the full production App::logic -> App::ui route, including search,
-// dialogs and save detection. All persistence is through CountingRepository.
+// dialogs, save detection and actual commit counts.
 fn frame(ui: &mut GroupUi, events: Vec<egui::Event>) -> egui::CursorIcon {
-    ui.time += 0.04;
-    let mut input = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE)),
-        time: Some(ui.time),
-        events,
-        ..Default::default()
-    };
-    let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
-    viewport.native_pixels_per_point = Some(1.0);
-    viewport.maximized = Some(false);
-    viewport.minimized = Some(false);
-    viewport.occluded = Some(false);
-    viewport.outer_rect = Some(Rect::from_min_size(Pos2::new(100.0, 60.0), WINDOW_SIZE));
-    viewport.inner_rect = viewport.outer_rect;
-    let ctx = ui.ctx.clone();
-    let mut app_frame = eframe::Frame::_new_kittest();
-    let mut output = ctx.run_ui(input, |root| {
-        eframe::App::logic(&mut ui.app, root.ctx(), &mut app_frame);
-        eframe::App::ui(&mut ui.app, root, &mut app_frame);
-    });
-    output.textures_delta.clear();
-    ui.shapes = output.shapes;
-    output.platform_output.cursor_icon
+    let mut input = lifecycle_ui_tests::viewport_input(ui, WINDOW_SIZE, false, false, false);
+    input.events = events;
+    ui.app_frame(input).platform_output.cursor_icon
 }
 
 fn click(ui: &mut GroupUi, point: Pos2) {
     for pressed in [true, false] {
         frame(
             ui,
-            vec![
-                egui::Event::PointerMoved(point),
-                egui::Event::PointerButton {
-                    pos: point,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
+            click_events(point, egui::PointerButton::Primary, pressed),
         );
     }
     frame(ui, Vec::new());
@@ -117,22 +51,12 @@ fn click_label(ui: &mut GroupUi, label: &str) {
 }
 
 fn command(ui: &mut GroupUi, key: egui::Key) {
-    let modifiers = egui::Modifiers {
-        ctrl: true,
-        command: true,
-        ..Default::default()
-    };
+    send_key(ui, key, egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+}
+
+fn send_key(ui: &mut GroupUi, key: egui::Key, modifiers: egui::Modifiers) {
     for pressed in [true, false] {
-        frame(
-            ui,
-            vec![egui::Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed,
-                repeat: false,
-                modifiers,
-            }],
-        );
+        frame(ui, vec![key_event(key, pressed, modifiers)]);
     }
 }
 
@@ -143,7 +67,7 @@ fn settle_undo(ui: &mut GroupUi) {
 }
 
 fn open_edit(ui: &mut GroupUi) {
-    let id = ui.app.model.entries[0].id;
+    let id = ui.app.model.entries[0].record.id;
     ui.app.edit(&ui.ctx, Some(id));
     for _ in 0..4 {
         frame(ui, Vec::new());
@@ -178,20 +102,20 @@ fn megabyte_json() -> String {
     payload
 }
 
-fn assert_layout_is_bounded(ui: &GroupUi, expected: &str, char_limit: usize) -> bool {
-    fn visit(shape: &egui::Shape, expected: &str, char_limit: usize, found: &mut bool) {
+fn assert_layout_is_bounded(ui: &GroupUi, expected: &str) -> bool {
+    fn visit(shape: &egui::Shape, expected: &str, found: &mut bool) {
         match shape {
             egui::Shape::Text(text) => {
                 let source = text.galley.text();
                 assert!(
-                    source.chars().count() <= char_limit,
+                    source.chars().count() <= INPUT_CHAR_LIMIT,
                     "a text galley laid out an over-limit clipboard payload"
                 );
                 *found |= source == expected;
             }
             egui::Shape::Vec(shapes) => {
                 for shape in shapes {
-                    visit(shape, expected, char_limit, found);
+                    visit(shape, expected, found);
                 }
             }
             _ => {}
@@ -199,15 +123,74 @@ fn assert_layout_is_bounded(ui: &GroupUi, expected: &str, char_limit: usize) -> 
     }
     let mut found = false;
     for shape in &ui.shapes {
-        visit(&shape.shape, expected, char_limit, &mut found);
+        visit(&shape.shape, expected, &mut found);
     }
     found
 }
 
 #[test]
+fn minimum_window_search_and_list_shortcuts_respect_focus_and_write_access() {
+    let key = |ui: &mut GroupUi, key, modifiers| {
+        for pressed in [true, false] {
+            frame(
+                ui,
+                vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    key_event(key, pressed, modifiers),
+                ],
+            );
+        }
+    };
+    let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+    for read_only in [false, true] {
+        let (mut ui, commits) = ready_ui("搜尋文字", "");
+        let before = ui.app.model.snapshot();
+        let token = ui.app.model.change_token();
+        ui.app.runtime.app.repository_state.read_only = read_only;
+        for _ in 0..3 {
+            frame(&mut ui, Vec::new());
+        }
+        if read_only {
+            let notice = ui.point(READ_ONLY_UPDATE_NOTICE);
+            let reload = ui.point("重新讀取");
+            assert!((notice.y - reload.y).abs() <= 1.0 && notice.x < reload.x);
+        } else {
+            assert!(ui.points(READ_ONLY_UPDATE_NOTICE).is_empty());
+        }
+        click_label(&mut ui, "根據名稱查找");
+        frame(&mut ui, vec![egui::Event::Text("搜尋".into())]);
+        key(&mut ui, egui::Key::A, ctrl);
+        assert!(ui.app.selected.is_empty());
+        key(&mut ui, egui::Key::Delete, egui::Modifiers::NONE);
+        assert!(ui.app.query.is_empty());
+        assert!(ui.app.dialog.is_none());
+        click_label(&mut ui, "搜尋文字");
+        click_label(&mut ui, "根據名稱查找");
+        key(&mut ui, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(ui.app.selected.len(), 1);
+        click_label(&mut ui, "搜尋文字");
+        assert!(ui.app.selected.is_empty());
+        key(&mut ui, egui::Key::A, ctrl);
+        assert_eq!(ui.app.selected.len(), 1);
+        assert_eq!(ui.points("已選 1").len(), 1);
+        key(&mut ui, egui::Key::Delete, egui::Modifiers::NONE);
+        if read_only {
+            assert!(ui.app.dialog.is_none());
+            click_label(&mut ui, "刪除");
+            assert!(ui.app.dialog.is_none());
+        } else {
+            assert!(matches!(&ui.app.dialog, Some(Dialog::Delete(rows)) if rows.len() == 1));
+            click_label(&mut ui, "×");
+        }
+        assert_eq!(ui.app.selected.len(), 1);
+        assert_no_writes(&mut ui, &commits, &before, token);
+    }
+}
+
+#[test]
 fn megabyte_unicode_search_paste_is_bounded_before_layout_and_never_writes() {
     let (mut ui, commits) = ready_ui("原始名稱", "原始備註");
-    let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
+    let original = ui.current().clone();
     let token = ui.app.model.change_token();
     click_label(&mut ui, "全選");
     assert_eq!(ui.app.selected.len(), 1);
@@ -220,10 +203,10 @@ fn megabyte_unicode_search_paste_is_bounded_before_layout_and_never_writes() {
     // A newly focused search may not paint its text in the paste frame. Every
     // galley emitted by that frame must already be bounded; its next ordinary
     // frame must paint the exact bounded query without any synthetic state.
-    assert_layout_is_bounded(&ui, &expected, INPUT_CHAR_LIMIT);
+    assert_layout_is_bounded(&ui, &expected);
     frame(&mut ui, Vec::new());
     assert!(
-        assert_layout_is_bounded(&ui, &expected, INPUT_CHAR_LIMIT),
+        assert_layout_is_bounded(&ui, &expected),
         "the search did not lay out the bounded query on its next frame"
     );
     assert_no_writes(&mut ui, &commits, &original, token);
@@ -254,7 +237,10 @@ impl EditField {
     fn value(self, ui: &GroupUi) -> &str {
         match ui.app.dialog.as_ref() {
             Some(Dialog::Edit {
-                name, description, ..
+                fields: EntryFields {
+                    name, description, ..
+                },
+                ..
             }) => match self {
                 Self::Name => name,
                 Self::Description => description,
@@ -268,7 +254,7 @@ impl EditField {
 fn megabyte_unicode_note_paste_is_bounded_and_keeps_draft_undo_redo() {
     let field = EditField::Description;
     let (mut ui, commits) = ready_ui("原始名稱🧪", "原始備註 é");
-    let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
+    let original = ui.current().clone();
     let token = ui.app.model.change_token();
     open_edit(&mut ui);
     let point = ui.point(field.label()) + Vec2::new(0.0, 24.0);
@@ -282,7 +268,7 @@ fn megabyte_unicode_note_paste_is_bounded_and_keeps_draft_undo_redo() {
     frame(&mut ui, vec![egui::Event::Paste(payload)]);
     assert_eq!(field.value(&ui), expected, "{field:?}");
     assert!(
-        assert_layout_is_bounded(&ui, &expected, INPUT_CHAR_LIMIT),
+        assert_layout_is_bounded(&ui, &expected),
         "the bounded edit value was not laid out in the paste frame"
     );
 
@@ -302,7 +288,7 @@ fn megabyte_unicode_note_paste_is_bounded_and_keeps_draft_undo_redo() {
 #[test]
 fn megabyte_unicode_import_name_paste_is_bounded_and_keeps_draft_undo_redo() {
     let (mut ui, commits) = ready_ui("原始名稱", "原始備註");
-    let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
+    let original = ui.current().clone();
     let token = ui.app.model.change_token();
     ui.app.edit(&ui.ctx, None);
     for _ in 0..4 {
@@ -315,47 +301,33 @@ fn megabyte_unicode_import_name_paste_is_bounded_and_keeps_draft_undo_redo() {
     let expected: String = payload.chars().take(INPUT_CHAR_LIMIT).collect();
     payload.insert_str(0, "\0\u{000b}\u{001f}");
     frame(&mut ui, vec![egui::Event::Paste(payload)]);
-    assert_eq!(ui.import().name, expected);
-    assert!(assert_layout_is_bounded(&ui, &expected, INPUT_CHAR_LIMIT));
+    assert_eq!(ui.import().fields.name, expected);
+    assert!(assert_layout_is_bounded(&ui, &expected));
     settle_undo(&mut ui);
     command(&mut ui, egui::Key::Z);
-    assert!(ui.import().name.is_empty());
+    assert!(ui.import().fields.name.is_empty());
     command(&mut ui, egui::Key::Y);
-    assert_eq!(ui.import().name, expected);
+    assert_eq!(ui.import().fields.name, expected);
     click_label(&mut ui, "×");
     assert!(ui.app.dialog.is_none());
     assert_no_writes(&mut ui, &commits, &original, token);
 }
 
-fn text_at_byte_limit(block: &str, limit: usize) -> String {
-    let mut text = block.repeat(limit / block.len());
-    text.push_str(&"x".repeat(limit - text.len()));
-    assert_eq!(text.len(), limit);
-    text
-}
-
 #[test]
-fn byte_limit_existing_names_and_notes_survive_open_and_unchanged_apply_without_writes() {
-    for (name, note) in [
-        (
-            "A".repeat(bnauth_core::MAX_NAME_BYTES),
-            "N".repeat(bnauth_core::MAX_DESCRIPTION_BYTES),
-        ),
-        (
-            text_at_byte_limit("中文🧪é", bnauth_core::MAX_NAME_BYTES),
-            text_at_byte_limit("備註🧪 é 👨‍👩‍👧‍👦 ", bnauth_core::MAX_DESCRIPTION_BYTES),
-        ),
-    ] {
+fn existing_names_and_notes_at_char_limit_survive_undo_and_unchanged_apply_without_writes() {
+    for (name, note) in [("A", "N"), ("🧪", "備")] {
+        let name = name.repeat(INPUT_CHAR_LIMIT);
+        let note = note.repeat(INPUT_CHAR_LIMIT);
         let (mut ui, commits) = ready_ui(&name, &note);
-        let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
+        let original = ui.current().clone();
         let token = ui.app.model.change_token();
         open_edit(&mut ui);
         assert_eq!(EditField::Name.value(&ui), name);
         assert_eq!(EditField::Description.value(&ui), note);
         for expected in [&name, &note] {
             assert!(
-                assert_layout_is_bounded(&ui, expected, bnauth_core::MAX_DESCRIPTION_BYTES),
-                "opening an existing long field must lay out its complete stored value"
+                assert_layout_is_bounded(&ui, expected),
+                "opening a full field must lay out the entire stored value"
             );
         }
         for field in [EditField::Name, EditField::Description] {
@@ -368,7 +340,7 @@ fn byte_limit_existing_names_and_notes_survive_open_and_unchanged_apply_without_
             assert_eq!(field.value(&ui), "暫時修改🧪");
             settle_undo(&mut ui);
             command(&mut ui, egui::Key::Z);
-            assert_eq!(field.value(&ui), before, "{field:?} long-value undo");
+            assert_eq!(field.value(&ui), before, "{field:?} undo");
             command(&mut ui, egui::Key::Y);
             assert_eq!(field.value(&ui), "暫時修改🧪", "{field:?} redo");
             command(&mut ui, egui::Key::Z);
@@ -388,7 +360,7 @@ fn search_256_scalar_boundary_preserves_unicode_and_lowercase_expansion() {
         "İ".repeat(INPUT_CHAR_LIMIT / 2),
     ] {
         let (mut ui, commits) = ready_ui(&name, "原始備註");
-        let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
+        let original = ui.current().clone();
         let token = ui.app.model.change_token();
         click_label(&mut ui, "根據名稱查找");
         // U+0130 lowercases to two scalars (i + combining dot). The 256-scalar
@@ -396,28 +368,25 @@ fn search_256_scalar_boundary_preserves_unicode_and_lowercase_expansion() {
         let query = name.to_lowercase();
         assert_eq!(query.chars().count(), INPUT_CHAR_LIMIT);
         frame(&mut ui, vec![egui::Event::Paste(query.clone())]);
+        frame(&mut ui, vec![egui::Event::Text("X".into())]);
         assert_eq!(ui.app.query, query);
-        assert_eq!(ui.app.visible_ids(), vec![ui.app.model.entries[0].id]);
+        assert_eq!(
+            ui.app.visible_ids(),
+            vec![ui.app.model.entries[0].record.id]
+        );
         assert_no_writes(&mut ui, &commits, &original, token);
     }
 }
 
 fn edit_key(ui: &mut GroupUi, key: egui::Key, shift: bool) {
-    for pressed in [true, false] {
-        frame(
-            ui,
-            vec![egui::Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed,
-                repeat: false,
-                modifiers: egui::Modifiers {
-                    shift,
-                    ..Default::default()
-                },
-            }],
-        );
-    }
+    send_key(
+        ui,
+        key,
+        egui::Modifiers {
+            shift,
+            ..Default::default()
+        },
+    );
 }
 
 fn focus_edit_field(ui: &mut GroupUi, field: EditField) -> egui::Id {
@@ -438,24 +407,6 @@ fn edit_selection(ui: &GroupUi, id: egui::Id) -> egui::text::CCursorRange {
         .unwrap()
 }
 
-fn edit_undo_points(
-    ui: &GroupUi,
-    id: egui::Id,
-    text: &str,
-) -> Vec<(egui::text::CCursorRange, String)> {
-    // Inspect a clone of egui's real undo history without changing the editor
-    // or manufacturing undo records. Rejected edits must add no hidden state.
-    let state = egui::text_edit::TextEditState::load(&ui.ctx, id).unwrap();
-    let mut undoer = state.undoer();
-    let mut current = (state.cursor.char_range().unwrap(), text.to_owned());
-    let mut points = Vec::new();
-    while let Some(previous) = undoer.undo(&current).cloned() {
-        points.push(previous.clone());
-        current = previous;
-    }
-    points
-}
-
 fn edit_input(paste: bool, text: &str) -> egui::Event {
     if paste {
         egui::Event::Paste(text.into())
@@ -464,245 +415,26 @@ fn edit_input(paste: bool, text: &str) -> egui::Event {
     }
 }
 
-fn legacy_field_values() -> [String; 2] {
-    let values = ["a".repeat(300), "中🧪é".repeat(100)];
-    for value in &values {
-        assert_eq!(value.chars().count(), 300);
-        assert!(value.len() <= bnauth_core::MAX_NAME_BYTES);
-    }
-    values
-}
-
 #[test]
-fn legacy_partial_replacement_is_atomic_preserves_selection_and_unchanged_apply_never_writes() {
+fn partial_replacement_limits_typing_and_paste_and_saves_exactly_once() {
     for field in [EditField::Name, EditField::Description] {
         for paste in [false, true] {
-            for before in legacy_field_values() {
-                let (mut ui, commits) = ready_ui(&before, &before);
-                let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
-                let token = ui.app.model.change_token();
-                open_edit(&mut ui);
-                let id = focus_edit_field(&mut ui, field);
-                edit_key(&mut ui, egui::Key::ArrowLeft, true);
-                settle_undo(&mut ui);
-                let selection = edit_selection(&ui, id);
-                assert_eq!(selection.primary.index.0, 299);
-                assert_eq!(selection.secondary.index.0, 300);
-                let undo_points = edit_undo_points(&ui, id, &before);
-
-                frame(&mut ui, vec![edit_input(paste, "X")]);
-                assert_eq!(
-                    field.value(&ui),
-                    before,
-                    "{field:?}, paste={paste}: rejecting replacement must not delete its selection"
-                );
-                assert_eq!(edit_selection(&ui, id), selection);
-                settle_undo(&mut ui);
-                assert_eq!(
-                    edit_undo_points(&ui, id, &before),
-                    undo_points,
-                    "{field:?}, paste={paste}: rejection added an undo point"
-                );
-                for key in [egui::Key::Z, egui::Key::Y] {
-                    command(&mut ui, key);
-                    assert_eq!(
-                        field.value(&ui),
-                        before,
-                        "{field:?}, paste={paste}, {key:?}"
-                    );
-                }
-                assert_no_writes(&mut ui, &commits, &original, token);
-                click_label(&mut ui, "套用");
-                assert!(ui.app.dialog.is_none());
-                assert_no_writes(&mut ui, &commits, &original, token);
-            }
-        }
-    }
-}
-
-#[test]
-fn legacy_long_fields_allow_delete_then_valid_correction_undo_and_exactly_one_apply_write() {
-    for field in [EditField::Name, EditField::Description] {
-        for paste in [false, true] {
-            for before in legacy_field_values() {
-                let (mut ui, commits) = ready_ui(&before, &before);
-                let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
-                let token = ui.app.model.change_token();
-                open_edit(&mut ui);
-                let id = focus_edit_field(&mut ui, field);
-
-                // Deletion is still available while the stored value exceeds
-                // the input cap, and undo restores the complete legacy value.
-                edit_key(&mut ui, egui::Key::Backspace, false);
-                let deleted: String = before.chars().take(299).collect();
-                assert_eq!(field.value(&ui), deleted, "{field:?} delete above cap");
-                settle_undo(&mut ui);
-                command(&mut ui, egui::Key::Z);
-                assert_eq!(field.value(&ui), before, "{field:?} deletion undo");
-
-                edit_key(&mut ui, egui::Key::End, false);
-                for _ in 0..45 {
-                    edit_key(&mut ui, egui::Key::ArrowLeft, true);
-                }
-                settle_undo(&mut ui);
-                assert_eq!(edit_selection(&ui, id).primary.index.0, 255);
-                assert_eq!(edit_selection(&ui, id).secondary.index.0, 300);
-                edit_key(&mut ui, egui::Key::Backspace, false);
-                let reduced: String = before.chars().take(255).collect();
-                assert_eq!(field.value(&ui), reduced, "{field:?} reduction below cap");
-                settle_undo(&mut ui);
-
-                frame(&mut ui, vec![edit_input(paste, "X")]);
-                let corrected = format!("{reduced}X");
-                assert_eq!(field.value(&ui), corrected, "{field:?}, paste={paste}");
-                assert_eq!(corrected.chars().count(), INPUT_CHAR_LIMIT);
-                settle_undo(&mut ui);
-                frame(&mut ui, vec![edit_input(paste, "Y")]);
-                assert_eq!(field.value(&ui), corrected, "{field:?} input cap changed");
-                settle_undo(&mut ui);
-
-                command(&mut ui, egui::Key::Z);
-                assert_eq!(field.value(&ui), reduced, "{field:?} correction undo");
-                command(&mut ui, egui::Key::Z);
-                assert_eq!(field.value(&ui), before, "{field:?} full legacy undo");
-                command(&mut ui, egui::Key::Y);
-                assert_eq!(field.value(&ui), reduced, "{field:?} reduction redo");
-                command(&mut ui, egui::Key::Y);
-                assert_eq!(field.value(&ui), corrected, "{field:?} correction redo");
-                assert_no_writes(&mut ui, &commits, &original, token);
-
-                click_label(&mut ui, "套用");
-                assert!(ui.app.dialog.is_none());
-                wait_runtime(&mut ui);
-                let saved = ui.app.runtime.app.current.as_deref().unwrap();
-                let mut expected = original.clone();
-                expected.revision += 1;
-                match field {
-                    EditField::Name => expected.authenticators[0].name = corrected,
-                    EditField::Description => expected.authenticators[0].description = corrected,
-                }
-                assert_eq!(
-                    saved, &expected,
-                    "{field:?}, paste={paste}: saved wrong data"
-                );
-                assert_eq!(ui.app.model.snapshot(), expected);
-                assert_eq!(commits.load(Ordering::Relaxed), 1);
-                assert!(!ui.app.runtime.app.saving);
-                assert!(!ui.app.runtime.app.has_pending());
-            }
-        }
-    }
-}
-
-#[test]
-fn legacy_same_frame_selection_and_replacement_follow_event_order_and_keep_undo() {
-    let key_event = |key, pressed, modifiers| egui::Event::Key {
-        key,
-        physical_key: Some(key),
-        pressed,
-        repeat: false,
-        modifiers,
-    };
-    let shift = egui::Modifiers {
-        shift: true,
-        ..Default::default()
-    };
-    let select_all = egui::Modifiers {
-        ctrl: true,
-        command: true,
-        ..Default::default()
-    };
-    for field in [EditField::Name, EditField::Description] {
-        for paste in [false, true] {
-            let before = "中🧪é".repeat(100);
+            let before = "中".repeat(INPUT_CHAR_LIMIT);
             let (mut ui, commits) = ready_ui(&before, &before);
-            let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
+            let original = ui.current().clone();
             let token = ui.app.model.change_token();
             open_edit(&mut ui);
             let id = focus_edit_field(&mut ui, field);
-            assert_eq!(edit_selection(&ui, id).primary.index.0, 300);
-            assert_eq!(edit_selection(&ui, id).secondary.index.0, 300);
-
-            // OS input may queue selection movement and replacement before the
-            // next paint. The replacement must use the new selection, and its
-            // rejection must preserve that selection rather than delete it.
-            frame(
-                &mut ui,
-                vec![
-                    key_event(egui::Key::ArrowLeft, true, shift),
-                    edit_input(paste, "X"),
-                ],
-            );
-            assert_eq!(field.value(&ui), before, "{field:?}, paste={paste}");
-            assert_eq!(edit_selection(&ui, id).primary.index.0, 299);
-            assert_eq!(edit_selection(&ui, id).secondary.index.0, 300);
-            frame(&mut ui, vec![key_event(egui::Key::ArrowLeft, false, shift)]);
-            assert_no_writes(&mut ui, &commits, &original, token);
-
-            let replacement = "有效修改🧪";
-            frame(
-                &mut ui,
-                vec![
-                    key_event(egui::Key::A, true, select_all),
-                    edit_input(paste, replacement),
-                ],
-            );
-            assert_eq!(field.value(&ui), replacement, "{field:?}, paste={paste}");
-            frame(&mut ui, vec![key_event(egui::Key::A, false, select_all)]);
-            settle_undo(&mut ui);
-            assert_no_writes(&mut ui, &commits, &original, token);
-            command(&mut ui, egui::Key::Z);
-            assert_eq!(field.value(&ui), before, "{field:?} same-frame edit undo");
-            click_label(&mut ui, "套用");
-            assert!(ui.app.dialog.is_none());
-            assert_no_writes(&mut ui, &commits, &original, token);
-        }
-    }
-}
-
-#[test]
-fn legacy_partial_replacement_rejects_257_then_accepts_256_and_saves_exactly_once() {
-    for field in [EditField::Name, EditField::Description] {
-        for paste in [false, true] {
-            let before = "中🧪é".repeat(100);
-            let (mut ui, commits) = ready_ui(&before, &before);
-            let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
-            let token = ui.app.model.change_token();
-            open_edit(&mut ui);
-            let id = focus_edit_field(&mut ui, field);
-            for _ in 0..100 {
-                edit_key(&mut ui, egui::Key::ArrowLeft, true);
-            }
+            edit_key(&mut ui, egui::Key::ArrowLeft, true);
             settle_undo(&mut ui);
             let selection = edit_selection(&ui, id);
-            assert_eq!(selection.primary.index.0, 200);
-            assert_eq!(selection.secondary.index.0, 300);
-            let undo_points = edit_undo_points(&ui, id, &before);
+            assert_eq!(selection.primary.index.0, INPUT_CHAR_LIMIT - 1);
+            assert_eq!(selection.secondary.index.0, INPUT_CHAR_LIMIT);
 
-            // This selection leaves room for 56 scalars. Reject all 57 of the
-            // first replacement, even though part of that input could fit.
-            let replacement = "替".repeat(56);
-            frame(
-                &mut ui,
-                vec![edit_input(paste, &format!("{replacement}換"))],
-            );
-            assert_eq!(
-                field.value(&ui),
-                before,
-                "{field:?}, paste={paste}: a 257-scalar result must reject the entire replacement"
-            );
-            assert_eq!(edit_selection(&ui, id), selection);
-            settle_undo(&mut ui);
-            assert_eq!(edit_undo_points(&ui, id, &before), undo_points);
-            assert_no_writes(&mut ui, &commits, &original, token);
-
-            // Replace the still-selected suffix directly, without a separate
-            // deletion. This exact-boundary replacement is one undoable edit.
-            frame(&mut ui, vec![edit_input(paste, &replacement)]);
-            let corrected = format!(
-                "{}{replacement}",
-                before.chars().take(200).collect::<String>()
-            );
+            // Replacing one selected character leaves room for one new character.
+            frame(&mut ui, vec![edit_input(paste, "🧪X")]);
+            frame(&mut ui, vec![egui::Event::Text("Y".into())]);
+            let corrected = format!("{}🧪", "中".repeat(INPUT_CHAR_LIMIT - 1));
             assert_eq!(corrected.chars().count(), INPUT_CHAR_LIMIT);
             assert_eq!(field.value(&ui), corrected, "{field:?}, paste={paste}");
             assert_eq!(edit_selection(&ui, id).primary.index.0, INPUT_CHAR_LIMIT);
@@ -725,7 +457,7 @@ fn legacy_partial_replacement_rejects_257_then_accepts_256_and_saves_exactly_onc
             click_label(&mut ui, "套用");
             assert!(ui.app.dialog.is_none());
             wait_runtime(&mut ui);
-            let saved = ui.app.runtime.app.current.as_deref().unwrap();
+            let saved = ui.current();
             let mut expected = original.clone();
             expected.revision += 1;
             match field {
@@ -745,11 +477,10 @@ fn legacy_partial_replacement_rejects_257_then_accepts_256_and_saves_exactly_onc
 }
 
 #[test]
-fn legacy_ime_empty_commit_then_undo_and_paste_keeps_event_order_and_ordinary_limit() {
+fn ime_empty_commit_then_undo_and_paste_keeps_event_order_and_input_limit() {
     for field in [EditField::Name, EditField::Description] {
-        let before = "中🧪é".repeat(100);
-        let (mut ui, commits) = ready_ui(&before, &before);
-        let original = ui.app.runtime.app.current.as_deref().unwrap().clone();
+        let (mut ui, commits) = ready_ui("原始名稱", "原始備註");
+        let original = ui.current().clone();
         let token = ui.app.model.change_token();
         open_edit(&mut ui);
         focus_edit_field(&mut ui, field);
@@ -768,22 +499,12 @@ fn legacy_ime_empty_commit_then_undo_and_paste_keeps_event_order_and_ordinary_li
         // Native Windows composition can remain active across idle frames.
         // Commit clears it, Undo restores the settled short preedit, and the
         // following paste therefore uses the ordinary 256-scalar input cap.
-        let modifiers = egui::Modifiers {
-            ctrl: true,
-            command: true,
-            ..Default::default()
-        };
+        let modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
         frame(
             &mut ui,
             vec![
                 egui::Event::Ime(egui::ImeEvent::Commit(String::new())),
-                egui::Event::Key {
-                    key: egui::Key::Z,
-                    physical_key: Some(egui::Key::Z),
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                },
+                key_event(egui::Key::Z, true, modifiers),
                 egui::Event::Paste("X".repeat(INPUT_CHAR_LIMIT + 1)),
             ],
         );
@@ -792,16 +513,22 @@ fn legacy_ime_empty_commit_then_undo_and_paste_keeps_event_order_and_ordinary_li
             "X".repeat(INPUT_CHAR_LIMIT),
             "{field:?}: empty native IME commit must precede Undo and paste"
         );
+        frame(&mut ui, vec![key_event(egui::Key::Z, false, modifiers)]);
+        edit_key(&mut ui, egui::Key::Backspace, false);
         frame(
             &mut ui,
-            vec![egui::Event::Key {
-                key: egui::Key::Z,
-                physical_key: Some(egui::Key::Z),
-                pressed: false,
-                repeat: false,
-                modifiers,
-            }],
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "拼音".into(),
+                active_range_chars: None,
+            })],
         );
+        let prefix = "X".repeat(INPUT_CHAR_LIMIT - 1);
+        assert_eq!(field.value(&ui), format!("{prefix}拼"));
+        frame(
+            &mut ui,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("組字".into()))],
+        );
+        assert_eq!(field.value(&ui), format!("{prefix}組"));
         assert_no_writes(&mut ui, &commits, &original, token);
         click_label(&mut ui, "×");
         assert!(ui.app.dialog.is_none());

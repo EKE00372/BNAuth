@@ -1,65 +1,26 @@
+use super::tests::add_test_group;
 use super::*;
+use crate::common::{Directory, sample};
 
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("BNAuth-restore-test-{}", Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-    fn primary(&self) -> PathBuf {
-        self.0.join("BNAuth.bnauth")
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        if self.0.parent() == Some(std::env::temp_dir().as_path())
-            && self
-                .0
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("BNAuth-restore-test-")
-        {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
-const T: i64 = 1_800_000_000_000;
 fn replacement(original: &VaultSnapshot) -> VaultSnapshot {
     let mut source = VaultSnapshot::new_empty();
-    source.groups.push(bnauth_core::Group {
-        id: Uuid::new_v4(),
-        name: " 原分組名稱 ".into(),
-        sort_order: 1,
-        is_ungrouped: false,
-    });
-    source.groups.push(bnauth_core::Group {
-        id: Uuid::new_v4(),
-        name: "空組".into(),
-        sort_order: 2,
-        is_ungrouped: false,
-    });
-    source = bnauth_core::prepare_import(
+    add_test_group(&mut source, " 完整還原的分組保留空格 ");
+    add_test_group(&mut source, "空組");
+    source = sample(
         &source,
+        1,
         " 原標題 ",
         " 完整備註\r\n第二行 ",
-        source.groups[1].id,
-        bnauth_core::parse_manual(
-            "3132333435363738393031323334353637383930",
-            "US123456789012",
-            "AbCd123456",
-        )
-        .unwrap(),
+        ("US123456789012", "AbCd123456"),
     )
-    .unwrap()
     .candidate(&source)
     .unwrap();
-    let mut copy = source.authenticators[0].clone();
-    copy.id = Uuid::new_v4();
-    copy.name = "另一組的同密鑰紀錄".into();
-    copy.group_id = source.groups[0].id;
-    source.authenticators.push(copy);
+    source.authenticators[0].alias = "跨組-A".into();
+    source.group_memberships.push(bnauth_core::GroupMembership {
+        group_id: source.groups[0].id,
+        authenticator_id: source.authenticators[0].id,
+        sort_order: 0,
+    });
     source.vault_id = original.vault_id;
     source.revision = original.revision;
     source
@@ -70,52 +31,43 @@ fn replacement_keeps_complete_restored_data_after_reopen_without_making_a_copy()
     let dir = Directory::new();
     let mut original = replacement(&VaultSnapshot::new_empty());
     original.revision = 1;
-    let mut legacy: serde_json::Value =
-        serde_json::from_slice(&native::encode(&original).unwrap()).unwrap();
-    for record in legacy["authenticators"].as_array_mut().unwrap() {
-        assert!(record.get("created_at_ms").is_none() && record.get("updated_at_ms").is_none());
-        record["created_at_ms"] = T.into();
-        record["updated_at_ms"] = (T + 1).into();
-    }
-    let old_bytes = serde_json::to_vec(&legacy).unwrap();
-    fs::write(dir.primary(), &old_bytes).unwrap();
-    let (mut repo, loaded) = Repository::open(dir.primary()).unwrap();
+    let old_bytes = serde_json::to_vec(&original).unwrap();
+    fs::write(dir.vault(), &old_bytes).unwrap();
+    let (mut repo, loaded) = Repository::open(dir.vault()).unwrap();
     assert_eq!(loaded.as_ref(), Some(&original));
-    assert_eq!(fs::read(dir.primary()).unwrap(), old_bytes);
-    let candidate = replacement(&original);
+    assert_eq!(fs::read(dir.vault()).unwrap(), old_bytes);
+    let mut backup = replacement(&VaultSnapshot::new_empty());
+    backup.revision = 7;
     let source = dir.0.join("完整備份.bnauth");
-    let source_bytes = native::encode(&candidate).unwrap();
+    let source_bytes = serde_json::to_vec(&backup).unwrap();
     fs::write(&source, &source_bytes).unwrap();
-    let before_restore = native::json_decode_calls();
-    let restored = repo.restore_from_preview(&candidate).unwrap();
-    // Only the installed primary is parsed.
-    assert_eq!(native::json_decode_calls() - before_restore, 1);
-    assert!(restored.warning.is_none());
-    assert_eq!(restored.snapshot.revision, original.revision + 1);
-    assert_eq!(restored.snapshot.vault_id, original.vault_id);
-    assert_eq!(restored.snapshot.groups, candidate.groups);
-    assert_eq!(restored.snapshot.authenticators, candidate.authenticators);
+    let preview = bnauth_core::prepare_full_restore_from_validated(
+        loaded.as_ref().map(Into::into),
+        native::read_full_for_restore(&source).unwrap(),
+    )
+    .unwrap();
+    let restored = repo.commit_checked(&preview.candidate);
+    backup.revision = original.revision + 1;
+    backup.vault_id = original.vault_id;
+    assert_eq!(restored, backup);
     assert_eq!(fs::read(source).unwrap(), source_bytes.as_slice());
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
     drop(repo);
-    let (repo, loaded) = Repository::open(dir.primary()).unwrap();
-    assert_eq!(loaded, Some(restored.snapshot));
+    let (repo, loaded) = Repository::open(dir.vault()).unwrap();
+    assert_eq!(loaded, Some(restored));
     drop(repo);
 }
 
 #[test]
 fn first_restore_creates_primary_without_a_previous_copy() {
     let dir = Directory::new();
-    let (mut repo, loaded) = Repository::open(dir.primary()).unwrap();
+    let (mut repo, loaded) = Repository::open(dir.vault()).unwrap();
     assert!(loaded.is_none());
-    let restored = repo
-        .restore_from_preview(&replacement(&VaultSnapshot::new_empty()))
-        .unwrap()
-        .snapshot;
+    let restored = repo.commit_checked(&replacement(&VaultSnapshot::new_empty()));
     assert_eq!(restored.revision, 1);
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     drop(repo);
-    let (repo, loaded) = Repository::open(dir.primary()).unwrap();
+    let (repo, loaded) = Repository::open(dir.vault()).unwrap();
     assert_eq!(loaded, Some(restored));
     drop(repo);
 }
@@ -123,23 +75,19 @@ fn first_restore_creates_primary_without_a_previous_copy() {
 #[test]
 fn failed_restore_keeps_the_original_primary_until_retry_succeeds() {
     let dir = Directory::new();
-    let (mut repo, _) = Repository::open(dir.primary()).unwrap();
+    let (mut repo, _) = Repository::open(dir.vault()).unwrap();
     let original = repo.commit(&VaultSnapshot::new_empty()).unwrap().snapshot;
-    let bytes = fs::read(dir.primary()).unwrap();
+    let bytes = fs::read(dir.vault()).unwrap();
     let candidate = replacement(&original);
     candidate.validate().unwrap();
     repo.fault = Some(Fault::At(FaultPoint::BeforeReplace));
     let before_failure = native::json_decode_calls();
-    assert!(repo.restore_from_preview(&candidate).is_err());
+    assert!(repo.commit(&candidate).is_err());
     assert_eq!(native::json_decode_calls() - before_failure, 0);
-    assert_eq!(fs::read(dir.primary()).unwrap(), bytes);
+    assert_eq!(fs::read(dir.vault()).unwrap(), bytes);
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     repo.assert_acknowledged(&original);
     repo.fault = None;
-    let before_retry = native::json_decode_calls();
-    let restored = repo.restore_from_preview(&candidate).unwrap();
-    assert_eq!(native::json_decode_calls() - before_retry, 1);
-    assert_eq!(restored.snapshot.groups, candidate.groups);
-    assert_eq!(restored.snapshot.authenticators, candidate.authenticators);
+    repo.commit_checked(&candidate);
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 }

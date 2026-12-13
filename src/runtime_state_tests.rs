@@ -5,9 +5,8 @@ use std::time::{Duration, Instant};
 fn clock_tooltip_reports_local_fallback_valid_anchor_and_latest_failure() {
     let mut clock = RuntimeClock::new();
     let style = Style::default();
-    let tooltip = |clock: &RuntimeClock, syncing| {
-        clock_status_tooltip(clock, syncing, &style, Color32::RED)
-    };
+    let tooltip =
+        |clock: &RuntimeClock, syncing| clock_status_tooltip(clock, syncing, &style, Color32::RED);
     let job = tooltip(&clock, false);
     assert_eq!(job.text, "所有驗證器共用校時。\n尚未校時");
     assert!(
@@ -17,10 +16,16 @@ fn clock_tooltip_reports_local_fallback_valid_anchor_and_latest_failure() {
     );
     clock.note_failure(bnauth_core::ErrorCode::retry_connection().to_string());
     let job = tooltip(&clock, true);
-    assert_eq!(job.text, "所有驗證器共用校時。\n正在校時\nE11：連線異常，請重試");
+    assert_eq!(
+        job.text,
+        "所有驗證器共用校時。\n正在校時\nE11：連線異常，請重試"
+    );
     let (failure, context) = job.sections.split_last().unwrap();
     let bytes = &failure.byte_range;
-    assert_eq!(&job.text[bytes.start.0..bytes.end.0], "E11：連線異常，請重試");
+    assert_eq!(
+        &job.text[bytes.start.0..bytes.end.0],
+        "E11：連線異常，請重試"
+    );
     assert_eq!(failure.format.color, Color32::RED);
     assert!(
         context
@@ -28,10 +33,7 @@ fn clock_tooltip_reports_local_fallback_valid_anchor_and_latest_failure() {
             .all(|section| section.format.color == Color32::PLACEHOLDER)
     );
 
-    let sent = Instant::now();
-    let wall = bnauth_core::now_ms();
-    let sample = bnauth_core::clock::validate_sample(wall, wall, wall, sent, sent).unwrap();
-    clock.apply(sample).unwrap();
+    clock.apply(crate::test_support::sample(0)).unwrap();
     let text = tooltip(&clock, false).text;
     assert!(text.contains("上次校時："));
     assert!(text.contains("RTT 0 ms"));
@@ -44,9 +46,11 @@ fn clock_tooltip_reports_local_fallback_valid_anchor_and_latest_failure() {
 
 #[cfg(windows)]
 #[test]
-fn disk_worker_validation_reload_and_shutdown_preserve_then_release_the_primary_guard() {
-    use bnauth_app::Phase;
+fn disk_worker_save_failure_reload_and_shutdown_preserve_then_release_the_primary_guard() {
+    use bnauth_app::{Event, Phase};
     use std::fs::{self, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
     struct Fixture(PathBuf);
     impl Drop for Fixture {
@@ -62,13 +66,13 @@ fn disk_worker_validation_reload_and_shutdown_preserve_then_release_the_primary_
             Ok((Box::new(DiskRepository(repo)), snapshot))
         }))
     }
-    fn wait(app: &mut Application) {
+    fn wait(app: &mut Application) -> Event {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            app.poll();
-            if app.phase != Phase::Loading && !app.saving && !app.cleaning {
-                assert!(app.error.is_none(), "{:?}", app.error);
-                return;
+            let mut events = app.poll();
+            if let Some(event) = events.pop() {
+                assert!(events.is_empty() && !app.save_in_progress());
+                return event;
             }
             assert!(Instant::now() < deadline, "disk worker did not finish");
             std::thread::sleep(Duration::from_millis(1));
@@ -85,27 +89,26 @@ fn disk_worker_validation_reload_and_shutdown_preserve_then_release_the_primary_
     fs::create_dir(&dir.0).unwrap();
     let path = dir.0.join("BNAuth.bnauth");
     let mut app = start(path.clone());
-    wait(&mut app);
+    assert!(matches!(wait(&mut app), Event::Loaded(_)));
     assert_eq!(app.phase, Phase::Missing);
-    let empty = VaultSnapshot::new_empty();
-    let candidate = bnauth_core::prepare_import(
-        &empty,
+    app.commit(VaultSnapshot::new_empty).unwrap();
+    assert_eq!(wait(&mut app), Event::Committed);
+    let mut candidate = app.current.as_deref().unwrap().clone();
+    crate::test_support::add_entry(
+        &mut candidate,
+        0,
         "人工驗證器",
         "",
-        empty.groups[0].id,
-        bnauth_core::parse_manual("3132333435363738393031323334353637383930", "", "").unwrap(),
-    )
-    .unwrap()
-    .candidate(&empty)
-    .unwrap();
-    app.commit(candidate, false).unwrap();
-    wait(&mut app);
+        "3132333435363738393031323334353637383930",
+    );
+    app.commit(|| candidate).unwrap();
+    assert_eq!(wait(&mut app), Event::Committed);
     let first = app.current.as_deref().unwrap().clone();
     assert_write_locked(&path);
 
     // The worker must release the old repository before opening its replacement.
     app.reload().unwrap();
-    wait(&mut app);
+    assert!(matches!(wait(&mut app), Event::Loaded(_)));
     assert_eq!(app.phase, Phase::Ready);
     assert_eq!(app.current.as_deref(), Some(&first));
     assert_write_locked(&path);
@@ -114,31 +117,23 @@ fn disk_worker_validation_reload_and_shutdown_preserve_then_release_the_primary_
         first
     );
 
-    // Submit malformed text at the public application boundary: repository
-    // validation must report it asynchronously before any disk write.
+    // A reader that denies replacement can prevent a valid edit from being saved.
     let bytes = fs::read(&path).unwrap();
-    let mut invalid = first.clone();
-    invalid.authenticators[0].name = "名稱\0含隱藏字元".into();
-    app.commit(invalid, false).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut failed = false;
-    loop {
-        for event in app.poll() {
-            assert!(!matches!(event, bnauth_app::Event::Committed { .. }));
-            failed |= event == bnauth_app::Event::Failed;
-        }
-        if !app.saving {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "validation worker did not finish"
-        );
-        std::thread::yield_now();
-    }
-    assert!(failed);
-    assert!(app.error.as_deref().unwrap().contains("U+0000"));
-    assert!(app.has_pending());
+    let reader = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .unwrap();
+    let mut edit = first.clone();
+    edit.authenticators[0].name = "待放棄的改名".into();
+    app.commit(|| edit.clone()).unwrap();
+    assert_eq!(wait(&mut app), Event::Failed);
+    assert_eq!(
+        app.error,
+        Some(bnauth_core::ErrorCode::FileInUse.notice().to_string())
+    );
+    assert_eq!(app.pending_snapshot(), Some(&edit));
+    drop(reader);
     assert_eq!(app.current.as_deref(), Some(&first));
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
@@ -154,18 +149,19 @@ fn disk_worker_validation_reload_and_shutdown_preserve_then_release_the_primary_
 
     let mut last = first.clone();
     last.authenticators[0].description = "背景保存完成".into();
-    app.commit(last, false).unwrap();
+    app.commit(|| last).unwrap();
     drop(app);
     // Drop joins the worker: the queued save is durable and its guard is released.
     let writable = OpenOptions::new().write(true).open(&path).unwrap();
     drop(writable);
     let mut edited = bnauth_adapters::native::decode(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(edited.revision, first.revision + 1);
+    assert_eq!(edited.authenticators[0].name, first.authenticators[0].name);
     assert_eq!(edited.authenticators[0].description, "背景保存完成");
     edited.authenticators[0].description = "關閉後外部修改".into();
     fs::write(&path, &*bnauth_adapters::native::encode(&edited).unwrap()).unwrap();
     let mut reopened = start(path.clone());
-    wait(&mut reopened);
+    assert!(matches!(wait(&mut reopened), Event::Loaded(_)));
     assert_eq!(reopened.current.as_deref(), Some(&edited));
     assert_write_locked(&path);
     drop(reopened);

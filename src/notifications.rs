@@ -47,7 +47,7 @@ impl Notifications {
         }
     }
 
-    pub fn retained_status(&mut self, text: impl Into<String>) {
+    pub fn sync(&mut self, text: impl Into<String>) {
         self.clear_status();
         self.retained_status = Some(Message::new(text.into(), STATUS_DURATION));
     }
@@ -70,8 +70,8 @@ impl Notifications {
         self.status = None;
     }
 
-    pub fn clear_status_if(&mut self, text: &str) {
-        self.status.take_if(|message| message.text == text);
+    pub fn clear_sync(&mut self) {
+        self.retained_status = None;
     }
 
     /// Return the text and the delay until it needs to be removed or replaced.
@@ -87,8 +87,11 @@ impl Notifications {
     }
 
     #[cfg(test)]
-    pub fn visible(&mut self, now: Instant) -> Option<&str> {
-        self.visible_for(now).map(|(text, _)| text)
+    pub fn visible(&mut self, now: Instant) -> Vec<&str> {
+        self.visible_for(now)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
     }
 
     /// Freeze the remaining display time before a hidden/minimized UI stops
@@ -126,21 +129,22 @@ mod tests {
         let mut notifications = Notifications::default();
         notifications.status("Saving");
         let first_paint = now + Duration::from_secs(60);
-        assert_eq!(notifications.visible(first_paint), Some("Saving"));
+        assert_eq!(notifications.visible(first_paint), ["Saving"]);
         assert_eq!(
             notifications.visible(first_paint + Duration::from_secs(2)),
-            Some("Saving")
+            ["Saving"]
         );
         notifications.status("Saved");
         let next_paint = first_paint + Duration::from_secs(20);
-        assert_eq!(notifications.visible(next_paint), Some("Saved"));
+        assert_eq!(notifications.visible(next_paint), ["Saved"]);
         assert_eq!(
             notifications.visible(next_paint + Duration::from_millis(2999)),
-            Some("Saved")
+            ["Saved"]
         );
-        assert_eq!(
-            notifications.visible(next_paint + Duration::from_secs(3)),
-            None
+        assert!(
+            notifications
+                .visible(next_paint + Duration::from_secs(3))
+                .is_empty()
         );
     }
 
@@ -149,19 +153,23 @@ mod tests {
         let now = Instant::now();
         let mut notifications = Notifications::default();
         notifications.status("Saving");
-        assert_eq!(notifications.visible(now), Some("Saving"));
+        assert_eq!(notifications.visible(now), ["Saving"]);
         notifications.warning("Time changed; using local time");
         assert_eq!(
             notifications.visible(now),
-            Some("Time changed; using local time")
+            ["Time changed; using local time"]
         );
         notifications.status("Saved");
         notifications.clear_status();
         assert_eq!(
             notifications.visible(now + Duration::from_millis(4999)),
-            Some("Time changed; using local time")
+            ["Time changed; using local time"]
         );
-        assert_eq!(notifications.visible(now + Duration::from_secs(5)), None);
+        assert!(
+            notifications
+                .visible(now + Duration::from_secs(5))
+                .is_empty()
+        );
         assert_eq!(notifications.pending_warning_count(), 0);
     }
 
@@ -171,22 +179,23 @@ mod tests {
         let mut notifications = Notifications::default();
         notifications.warning("First");
         notifications.warning("Second");
-        assert_eq!(notifications.visible(now), Some("First"));
+        assert_eq!(notifications.visible(now), ["First"]);
         notifications.pause(now + Duration::from_secs(2));
         notifications.pause(now + Duration::from_secs(60));
         let resumed = now + Duration::from_secs(120);
-        assert_eq!(notifications.visible(resumed), Some("First"));
+        assert_eq!(notifications.visible(resumed), ["First"]);
         assert_eq!(
             notifications.visible(resumed + Duration::from_millis(2999)),
-            Some("First")
+            ["First"]
         );
         assert_eq!(
             notifications.visible(resumed + Duration::from_secs(3)),
-            Some("Second")
+            ["Second"]
         );
-        assert_eq!(
-            notifications.visible(resumed + Duration::from_secs(8)),
-            None
+        assert!(
+            notifications
+                .visible(resumed + Duration::from_secs(8))
+                .is_empty()
         );
     }
 
@@ -195,18 +204,19 @@ mod tests {
         let now = Instant::now();
         let mut notifications = Notifications::default();
         notifications.status("Saved");
-        assert_eq!(notifications.visible(now), Some("Saved"));
+        assert_eq!(notifications.visible(now), ["Saved"]);
         notifications.pause(now + Duration::from_secs(1));
         let resumed = now + Duration::from_secs(60);
-        assert_eq!(notifications.visible(resumed), Some("Saved"));
+        assert_eq!(notifications.visible(resumed), ["Saved"]);
         assert_eq!(
             notifications.visible(resumed + Duration::from_millis(1999)),
-            Some("Saved")
+            ["Saved"]
         );
         notifications.clear_status();
-        assert_eq!(
-            notifications.visible(resumed + Duration::from_secs(2)),
-            None
+        assert!(
+            notifications
+                .visible(resumed + Duration::from_secs(2))
+                .is_empty()
         );
     }
 
@@ -219,23 +229,26 @@ mod tests {
         notifications.warning("First");
         notifications.warning("Second");
         assert_eq!(notifications.pending_warning_count(), 2);
-        assert_eq!(notifications.visible(now), Some("First"));
+        assert_eq!(notifications.visible(now), ["First"]);
         assert_eq!(
             notifications.visible(now + Duration::from_secs(4)),
-            Some("First")
+            ["First"]
         );
         notifications.warning("First");
         assert_eq!(
             notifications.visible(now + Duration::from_secs(5)),
-            Some("Second")
+            ["Second"]
         );
         notifications.warning("First");
         assert_eq!(notifications.pending_warning_count(), 2);
         assert_eq!(
             notifications.visible(now + Duration::from_secs(10)),
-            Some("First")
+            ["First"]
         );
-        assert_eq!(notifications.visible(now + Duration::from_secs(15)), None);
+        assert!(
+            notifications
+                .visible(now + Duration::from_secs(15))
+                .is_empty()
+        );
     }
-
 }

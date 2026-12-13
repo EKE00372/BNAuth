@@ -1,5 +1,7 @@
 use super::*;
-use std::process::{Command, Stdio};
+use crate::common::{Directory as TestDirectory, sample};
+use std::{os::windows::fs::OpenOptionsExt, process::Command};
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 impl Repository {
     pub(super) fn assert_acknowledged(&self, expected: &VaultSnapshot) {
@@ -8,39 +10,35 @@ impl Repository {
         let bytes = native::encode(expected).unwrap();
         assert_eq!(current.stamp.hash[..], Sha256::digest(&*bytes)[..]);
     }
+
+    pub(super) fn commit_checked(&mut self, candidate: &VaultSnapshot) -> VaultSnapshot {
+        let before = native::json_decode_calls();
+        let saved = self.commit(candidate).unwrap();
+        // Only the installed primary is parsed.
+        assert_eq!(native::json_decode_calls() - before, 1);
+        assert!(saved.warning.is_none());
+        assert_eq!(saved.snapshot, expected_save(candidate));
+        self.assert_acknowledged(&saved.snapshot);
+        saved.snapshot
+    }
+
+    fn fail_with_residue(&mut self, candidate: &VaultSnapshot) -> PathBuf {
+        self.fault = Some(Fault::PartialWriteAndCleanup);
+        assert_eq!(
+            self.commit(candidate).unwrap_err(),
+            ErrorCode::WriteFailed.notice().to_string()
+        );
+        assert!(self.cleanup_required());
+        assert!(!self.is_blocked());
+        self.cleanup_pending[0].path.clone()
+    }
 }
 
-struct TestDirectory(PathBuf);
-impl TestDirectory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("BNAuth-storage-test-{}", Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-    fn vault(&self) -> PathBuf {
-        self.0.join("BNAuth.bnauth")
-    }
-}
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        // Only the unique test directory created by this fixture is removed.
-        if self.0.parent() == Some(std::env::temp_dir().as_path())
-            && self
-                .0
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("BNAuth-storage-test-")
-        {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
 fn empty() -> VaultSnapshot {
     VaultSnapshot::new_empty()
 }
 
-fn add_test_group(snapshot: &mut VaultSnapshot, name: &str) {
+pub(super) fn add_test_group(snapshot: &mut VaultSnapshot, name: &str) {
     let sort_order = snapshot.groups.len() as u32;
     snapshot.groups.push(bnauth_core::Group {
         id: Uuid::new_v4(),
@@ -48,6 +46,92 @@ fn add_test_group(snapshot: &mut VaultSnapshot, name: &str) {
         sort_order,
         is_ungrouped: false,
     });
+}
+
+fn group_edit(original: &VaultSnapshot) -> VaultSnapshot {
+    let mut candidate = original.clone();
+    add_test_group(&mut candidate, "保存變更");
+    candidate
+}
+
+fn expected_save(candidate: &VaultSnapshot) -> VaultSnapshot {
+    let mut expected = candidate.clone();
+    expected.revision += 1;
+    expected
+}
+
+fn prepare_save(repo: &mut Repository, existing: bool) -> VaultSnapshot {
+    if existing {
+        let original = repo.commit(&empty()).unwrap().snapshot;
+        group_edit(&original)
+    } else {
+        empty()
+    }
+}
+
+#[test]
+fn binding_counts_escaped_text_revision_and_clock_exactly_as_saved() {
+    let dir = TestDirectory::new();
+    let mut current = snapshot_with_record_and_clock();
+    current.revision = 9;
+    fs::write(dir.vault(), serde_json::to_vec(&current).unwrap()).unwrap();
+    let (mut repo, _) = Repository::open(dir.vault()).unwrap();
+    let mut candidate = current.clone();
+    let mut row = current.authenticators[0].clone();
+    row.id = Uuid::new_v4();
+    row.secret = bnauth_core::Secret::from_bytes([42; 20]);
+    row.name = "含有\"引號\"".into();
+    row.description = "備註\\原文".into();
+    row.alias = "小羽車-A1".into();
+    let projected =
+        native::check_binding_size(&current, &row.name, &row.description, &row.alias, 1).unwrap();
+    candidate
+        .group_memberships
+        .push(bnauth_core::GroupMembership {
+            group_id: current.groups[0].id,
+            authenticator_id: row.id,
+            sort_order: 1,
+        });
+    candidate.authenticators.push(row);
+    repo.commit_checked(&candidate);
+    assert_eq!(fs::metadata(dir.vault()).unwrap().len(), projected as u64);
+}
+
+#[test]
+fn restoring_or_saving_only_the_clock_tracks_the_verified_primary() {
+    let dir = TestDirectory::new();
+    let mut expected = snapshot_with_record_and_clock();
+    expected.revision = 10;
+    let backup = dir.0.join("完整備份.bnauth");
+    fs::write(&backup, native::encode(&expected).unwrap()).unwrap();
+
+    let mut original = expected.with_battlenet_clock(None);
+    original.revision -= 1;
+    fs::write(dir.vault(), native::encode(&original).unwrap()).unwrap();
+    let (mut repo, loaded) = Repository::open(dir.vault()).unwrap();
+    repo.assert_acknowledged(&original);
+    let candidate = loaded
+        .unwrap()
+        .with_battlenet_clock(expected.service_time_sync.battlenet.clone());
+    assert_eq!(repo.commit_checked(&candidate), expected);
+    drop(repo);
+
+    let mut small = empty();
+    small.vault_id = expected.vault_id;
+    small.revision = original.revision;
+    fs::write(dir.vault(), native::encode(&small).unwrap()).unwrap();
+    let (mut repo, _) = Repository::open(dir.vault()).unwrap();
+    let preview = bnauth_core::prepare_full_restore_from_validated(
+        Some((&small).into()),
+        native::read_full_for_restore(&backup).unwrap(),
+    )
+    .unwrap();
+    repo.assert_acknowledged(&small);
+    repo.fault = Some(Fault::At(FaultPoint::BeforeWrite));
+    assert!(repo.commit(&preview.candidate).is_err());
+    repo.assert_acknowledged(&small);
+    repo.fault = None;
+    assert_eq!(repo.commit_checked(&preview.candidate), expected);
 }
 
 fn assert_primary_is_read_only(path: &Path) {
@@ -72,10 +156,8 @@ fn primary_guard_allows_reads_blocks_changes_and_releases_on_repository_drop() {
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
     let first = repo.commit(&empty()).unwrap().snapshot;
     assert_primary_is_read_only(&dir.vault());
-    let mut changed = first;
-    add_test_group(&mut changed, "保存變更");
-    let second = repo.commit(&changed).unwrap().snapshot;
-    assert_eq!(second.revision, 2);
+    let changed = group_edit(&first);
+    let second = repo.commit_checked(&changed);
     assert_primary_is_read_only(&dir.vault());
     let bytes = fs::read(dir.vault()).unwrap();
     drop(repo);
@@ -96,25 +178,18 @@ fn primary_guard_allows_reads_blocks_changes_and_releases_on_repository_drop() {
     fs::remove_file(dir.vault()).unwrap();
 }
 
-#[test]
-fn metadata_commit_preserves_complete_records_and_primary_guard_after_rollback_cleanup() {
+fn snapshot_with_record_and_clock() -> VaultSnapshot {
     use bnauth_core::TimeSyncRecord;
 
     const TIME: i64 = 1_800_000_000_000;
     let mut candidate = VaultSnapshot::new_empty();
-    candidate = bnauth_core::prepare_import(
+    candidate = sample(
         &candidate,
+        0,
         "  人工驗證器  ",
         "原始備註\n保留原文",
-        candidate.groups[0].id,
-        bnauth_core::parse_manual(
-            "3132333435363738393031323334353637383930",
-            "US-1234-5678-9012",
-            "AB12CD34EF",
-        )
-        .unwrap(),
+        ("US-1234-5678-9012", "AB12CD34EF"),
     )
-    .unwrap()
     .candidate(&candidate)
     .unwrap();
     let sync = TimeSyncRecord {
@@ -126,19 +201,19 @@ fn metadata_commit_preserves_complete_records_and_primary_guard_after_rollback_c
     };
     candidate.service_time_sync.battlenet = Some(sync);
     candidate.validate().unwrap();
+    candidate
+}
 
+#[test]
+fn metadata_commit_preserves_complete_records_and_primary_guard_after_rollback_cleanup() {
+    let candidate = snapshot_with_record_and_clock();
     let dir = TestDirectory::new();
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
     let first = repo.commit(&candidate).unwrap().snapshot;
     assert_primary_is_read_only(&dir.vault());
     let mut changed = first.clone();
     changed.authenticators[0].description = "只有備註變更".into();
-    let second = repo.commit(&changed).unwrap();
-    assert!(second.warning.is_none());
-    let mut expected = changed;
-    expected.revision += 1;
-    assert_eq!(second.snapshot, expected);
-    repo.assert_acknowledged(&expected);
+    let expected = repo.commit_checked(&changed);
     assert!(!repo.is_blocked());
     assert!(!repo.cleanup_required());
     assert!(find_remnants(&dir.0).unwrap().is_empty());
@@ -156,27 +231,19 @@ fn metadata_commit_preserves_complete_records_and_primary_guard_after_rollback_c
 fn external_text_reformat_requires_closed_repository_and_can_then_be_loaded() {
     let dir = TestDirectory::new();
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
-    let original = repo.commit(&empty()).unwrap().snapshot;
-    let mut legacy = original;
-    legacy.groups[0].name = "未分組".into();
-    add_test_group(&mut legacy, "預設");
-    add_test_group(&mut legacy, "預設(2)");
-    let compact = serde_json::to_vec(&legacy).unwrap();
+    let mut expected = repo.commit(&empty()).unwrap().snapshot;
+    add_test_group(&mut expected, "自訂分組");
+    let compact = serde_json::to_vec(&expected).unwrap();
     assert!(fs::write(dir.vault(), &compact).is_err());
     drop(repo);
     fs::write(dir.vault(), &compact).unwrap();
     let (mut repo, loaded) = Repository::open(dir.vault()).unwrap();
-    let mut expected = legacy;
-    expected.groups[0].name = "預設".into();
-    expected.groups[1].name = "預設(3)".into();
     assert_eq!(loaded.as_ref(), Some(&expected));
     assert_eq!(fs::read(dir.vault()).unwrap(), compact);
 
-    add_test_group(&mut expected, "改名後新增分組");
-    let saved = repo.commit_edit(&expected).unwrap();
-    expected.revision += 1;
-    assert_eq!(saved.snapshot, expected);
-    assert_eq!(native::read_full(&dir.vault()).unwrap(), expected);
+    add_test_group(&mut expected, "重新開啟後新增分組");
+    let saved = repo.commit_checked(&expected);
+    assert_eq!(native::read_full(&dir.vault()).unwrap(), saved);
 }
 
 #[test]
@@ -186,9 +253,6 @@ fn stale_revision_invalid_candidate_and_external_changes_do_not_overwrite() {
     let first = repo.commit(&empty()).unwrap().snapshot;
     let bytes = fs::read(dir.vault()).unwrap();
     let mut bad = first.clone();
-    bad.revision = 0;
-    assert!(repo.commit(&bad).is_err());
-    bad = first.clone();
     bad.groups.clear();
     assert!(repo.commit(&bad).is_err());
     assert_eq!(fs::read(dir.vault()).unwrap(), bytes);
@@ -197,6 +261,7 @@ fn stale_revision_invalid_candidate_and_external_changes_do_not_overwrite() {
     assert!(!repo.is_blocked());
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     assert_primary_is_read_only(&dir.vault());
+    let stale = group_edit(&first);
     let mut external = first.clone();
     add_test_group(&mut external, "外部修改");
     external.revision += 1;
@@ -208,10 +273,11 @@ fn stale_revision_invalid_candidate_and_external_changes_do_not_overwrite() {
     let (mut repo, loaded) = Repository::open(dir.vault()).unwrap();
     assert_eq!(loaded.as_ref(), Some(&external));
     assert!(
-        repo.commit(&first)
+        repo.commit(&stale)
             .unwrap_err()
             .contains("與上次讀取的資料檔不符")
     );
+    repo.assert_acknowledged(&external);
     assert_eq!(fs::read(dir.vault()).unwrap(), *external_bytes);
 }
 
@@ -236,21 +302,22 @@ fn first_create_never_overwrites_a_file_created_after_open() {
     }
 }
 
+fn hold_open(path: &Path, share_mode: u32) -> File {
+    OpenOptions::new()
+        .read(true)
+        .share_mode(share_mode)
+        .open(path)
+        .unwrap()
+}
+
 #[test]
 fn sharing_violation_keeps_main_file_and_can_retry_after_handle_closes() {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
     let dir = TestDirectory::new();
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
-    let mut changed = repo.commit(&empty()).unwrap().snapshot;
-    let original = changed.clone();
+    let original = repo.commit(&empty()).unwrap().snapshot;
+    let changed = group_edit(&original);
     let old = fs::read(dir.vault()).unwrap();
-    let blocker = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(dir.vault())
-        .unwrap();
-    add_test_group(&mut changed, "保存變更");
+    let blocker = hold_open(&dir.vault(), FILE_SHARE_READ);
     let before_failure = native::json_decode_calls();
     let error = repo.commit(&changed).unwrap_err();
     // Readback verified the original's identity and all its bytes, retaining its guard.
@@ -263,14 +330,41 @@ fn sharing_violation_keeps_main_file_and_can_retry_after_handle_closes() {
     assert!(find_remnants(&dir.0).unwrap().is_empty());
     drop(blocker);
     assert_primary_is_read_only(&dir.vault());
-    let before_retry = native::json_decode_calls();
-    let saved = repo.commit(&changed).unwrap().snapshot;
-    assert_eq!(native::json_decode_calls() - before_retry, 1);
-    let mut expected = changed;
-    expected.revision += 1;
-    assert_eq!(saved, expected);
-    repo.assert_acknowledged(&expected);
+    repo.commit_checked(&changed);
     assert_primary_is_read_only(&dir.vault());
+    assert!(find_remnants(&dir.0).unwrap().is_empty());
+}
+
+fn assert_retryable_failure(fault: Fault, existing: bool, expected: ErrorCode) {
+    let dir = TestDirectory::new();
+    let (mut repo, _) = Repository::open(dir.vault()).unwrap();
+    let candidate = prepare_save(&mut repo, existing);
+    let original = existing.then(|| fs::read(dir.vault()).unwrap());
+    let acknowledged = repo.current;
+
+    repo.fault = Some(fault);
+    let error = repo.commit(&candidate).unwrap_err();
+    assert_eq!(error, expected.notice().to_string(), "{fault:?}");
+    assert!(!repo.is_blocked());
+    assert!(!repo.cleanup_required());
+    assert_eq!(repo.current, acknowledged);
+    assert_eq!(
+        fs::read_dir(&dir.0).unwrap().count(),
+        usize::from(existing),
+        "{fault:?}"
+    );
+    if let Some(bytes) = original {
+        assert_eq!(fs::read(dir.vault()).unwrap(), bytes, "{fault:?}");
+        repo.assert_acknowledged(&native::decode(&bytes).unwrap());
+        assert_primary_is_read_only(&dir.vault());
+    } else {
+        assert!(!dir.vault().exists());
+        assert!(repo.current.is_none());
+    }
+
+    repo.fault = None;
+    let saved = repo.commit_checked(&candidate);
+    assert_eq!(native::read(&dir.vault()).unwrap().0, saved);
     assert!(find_remnants(&dir.0).unwrap().is_empty());
 }
 
@@ -286,22 +380,7 @@ fn injected_write_flush_stage_replace_and_readback_failures_preserve_old_commit(
         Fault::Replace1177,
         Fault::At(FaultPoint::ReadBack),
     ] {
-        let dir = TestDirectory::new();
-        let (mut repo, _) = Repository::open(dir.vault()).unwrap();
-        let first = repo.commit(&empty()).unwrap().snapshot;
-        let old = fs::read(dir.vault()).unwrap();
-        let mut changed = first.clone();
-        add_test_group(&mut changed, "保存變更");
-        repo.fault = Some(fault);
-        let error = repo.commit(&changed).unwrap_err();
-        assert_eq!(error, ErrorCode::WriteFailed.notice().to_string());
-        assert_eq!(fs::read(dir.vault()).unwrap(), old, "{fault:?}");
-        repo.assert_acknowledged(&first);
-        assert_primary_is_read_only(&dir.vault());
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1, "{fault:?}");
-        repo.fault = None;
-        let saved = repo.commit(&changed).unwrap();
-        assert_eq!(saved.snapshot.revision, 2);
+        assert_retryable_failure(fault, true, ErrorCode::WriteFailed);
     }
 }
 
@@ -313,54 +392,29 @@ fn failed_first_save_can_retry_without_leaving_a_false_commit() {
         Fault::At(FaultPoint::BeforeReplace),
         Fault::At(FaultPoint::ReadBack),
     ] {
-        let dir = TestDirectory::new();
-        let (mut repo, _) = Repository::open(dir.vault()).unwrap();
-        let candidate = empty();
-        repo.fault = Some(fault);
-        assert!(repo.commit(&candidate).is_err());
-        assert!(!dir.vault().exists());
-        assert!(repo.current.is_none());
-        repo.fault = None;
-        assert_eq!(repo.commit(&candidate).unwrap().snapshot.revision, 1);
+        assert_retryable_failure(fault, false, ErrorCode::WriteFailed);
     }
 }
 
 #[test]
 fn failed_save_reports_retained_cleanup_until_retry_without_committing() {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-
     let dir = TestDirectory::new();
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
     let original = repo.commit(&empty()).unwrap().snapshot;
     let original_bytes = fs::read(dir.vault()).unwrap();
-    let mut candidate = original.clone();
-    add_test_group(&mut candidate, "保存變更");
-    repo.fault = Some(Fault::PartialWriteAndCleanup);
-    assert_eq!(
-        repo.commit(&candidate).unwrap_err(),
-        ErrorCode::WriteFailed.notice().to_string()
-    );
-    assert!(repo.cleanup_required());
-    assert!(!repo.is_blocked());
+    let candidate = group_edit(&original);
+    let residue = repo.fail_with_residue(&candidate);
     repo.assert_acknowledged(&original);
     assert_eq!(fs::read(dir.vault()).unwrap(), original_bytes);
     assert_primary_is_read_only(&dir.vault());
     assert_eq!(find_remnants(&dir.0).unwrap().len(), 1);
-    assert!(repo.commit(&candidate).unwrap_err().contains("清理暫存檔"));
-    let residue = dir
-        .0
-        .join(repo.cleanup_pending[0].path.file_name().unwrap());
+    let residue = dir.0.join(residue.file_name().unwrap());
     let cleanup_notice = ErrorCode::FileInUse
         .manual_delete(residue.display())
         .to_string();
     assert_eq!(repo.retry_cleanup().unwrap_err(), cleanup_notice);
     repo.fault = None;
-    let blocker = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(&residue)
-        .unwrap();
+    let blocker = hold_open(&residue, FILE_SHARE_READ);
     assert_eq!(repo.retry_cleanup().unwrap_err(), cleanup_notice);
     assert!(repo.cleanup_required());
     assert!(!repo.is_blocked());
@@ -372,15 +426,15 @@ fn failed_save_reports_retained_cleanup_until_retry_without_committing() {
     assert_eq!(fs::read(dir.vault()).unwrap(), original_bytes);
     assert!(find_remnants(&dir.0).unwrap().is_empty());
 
-    repo.fault = Some(Fault::PartialWriteAndCleanup);
-    assert!(repo.commit(&candidate).is_err());
-    let residue = repo.cleanup_pending[0].path.clone();
+    let residue = repo.fail_with_residue(&candidate);
     repo.defer_cleanup();
     assert!(!repo.cleanup_required());
     assert!(residue.exists());
     assert_eq!(fs::read(dir.vault()).unwrap(), original_bytes);
     repo.fault = None;
-    let saved = repo.commit(&candidate).unwrap().snapshot;
+    let mut fresh = original;
+    add_test_group(&mut fresh, "放棄後新增分組");
+    let saved = repo.commit_checked(&fresh);
     assert!(residue.exists());
     drop(repo);
 
@@ -394,19 +448,16 @@ fn startup_restores_a_retained_rollback_when_the_primary_is_missing() {
     let dir = TestDirectory::new();
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
     let original = repo.commit(&empty()).unwrap().snapshot;
-    let mut next = original.clone();
-    add_test_group(&mut next, "保存變更");
+    let next = group_edit(&original);
     repo.fault = Some(Fault::At(FaultPoint::Cleanup));
-    let outcome = repo.commit(&next).unwrap();
-    assert!(outcome.warning.is_none());
-    assert_eq!(outcome.snapshot.revision, 2);
-    assert_eq!(native::read(&dir.vault()).unwrap().0, outcome.snapshot);
+    let mut another = repo.commit_checked(&next);
+    assert_eq!(native::read(&dir.vault()).unwrap().0, another);
     assert!(!repo.cleanup_required());
     assert_eq!(find_remnants(&dir.0).unwrap().len(), 1);
     assert_primary_is_read_only(&dir.vault());
     repo.fault = None;
-    let saved = repo.commit(&outcome.snapshot).unwrap().snapshot;
-    assert_eq!(saved.revision, 3);
+    add_test_group(&mut another, "再次保存");
+    let saved = repo.commit_checked(&another);
     drop(repo);
 
     let held_primary = dir.0.join("held-primary.bnauth");
@@ -419,7 +470,7 @@ fn startup_restores_a_retained_rollback_when_the_primary_is_missing() {
     assert_primary_is_read_only(&dir.vault());
     let mut edited = original;
     add_test_group(&mut edited, "復原後可保存");
-    let updated = repo.commit(&edited).unwrap().snapshot;
+    let updated = repo.commit_checked(&edited);
     assert_eq!(native::read(&dir.vault()).unwrap().0, updated);
 }
 
@@ -428,8 +479,7 @@ fn external_write_in_replace_window_preserves_its_rollback_and_blocks_further_wr
     let dir = TestDirectory::new();
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
     let original = repo.commit(&empty()).unwrap().snapshot;
-    let mut candidate = original.clone();
-    add_test_group(&mut candidate, "保存變更");
+    let candidate = group_edit(&original);
     repo.fault = Some(Fault::ExternalChangeBeforeReplace);
     let error = repo.commit(&candidate).unwrap_err();
     assert!(error.contains("外部修改"));
@@ -475,7 +525,7 @@ fn same_path_case_and_parent_alias_are_single_writer_even_on_same_thread() {
 }
 
 #[test]
-fn hardlinked_main_and_corrupt_or_newer_main_are_not_replaced() {
+fn hardlinked_main_and_unsupported_versions_are_not_replaced() {
     let dir = TestDirectory::new();
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
     repo.commit(&empty()).unwrap();
@@ -483,43 +533,74 @@ fn hardlinked_main_and_corrupt_or_newer_main_are_not_replaced() {
     fs::hard_link(dir.vault(), dir.0.join("copy.bnauth")).unwrap();
     assert!(Repository::open(dir.vault()).is_err());
     fs::remove_file(dir.0.join("copy.bnauth")).unwrap();
-    let mut future = serde_json::to_value(native::read(&dir.vault()).unwrap().0).unwrap();
-    future["schema_version"] = serde_json::json!(2);
-    let bytes = serde_json::to_vec_pretty(&future).unwrap();
-    fs::write(dir.vault(), &bytes).unwrap();
-    assert!(Repository::open(dir.vault()).is_err());
-    assert_eq!(fs::read(dir.vault()).unwrap(), bytes);
+    let rollback = dir
+        .0
+        .join(format!(".BNAuth.bnauth.{}.rollback", Uuid::new_v4()));
+    let valid = fs::read(dir.vault()).unwrap();
+    fs::write(&rollback, &valid).unwrap();
+    for version in [1, 3] {
+        let mut unsupported = serde_json::to_value(empty()).unwrap();
+        unsupported["schema_version"] = version.into();
+        if version == 1 {
+            unsupported
+                .as_object_mut()
+                .unwrap()
+                .remove("group_memberships");
+        }
+        let bytes = serde_json::to_vec_pretty(&unsupported).unwrap();
+        fs::write(dir.vault(), &bytes).unwrap();
+        assert_eq!(
+            Repository::open(dir.vault()).err().unwrap(),
+            ErrorCode::CorruptFile.notice().to_string()
+        );
+        assert_eq!(fs::read(dir.vault()).unwrap(), bytes);
+        assert_eq!(fs::read(&rollback).unwrap(), valid);
+    }
 }
 
 #[test]
-fn native_files_with_null_or_missing_secrets_are_rejected_and_preserved() {
+fn v1_or_missing_secrets_are_rejected_without_overwriting_the_original_files() {
     let dir = TestDirectory::new();
     let primary = dir.vault();
     let group_file = dir.0.join("原生分組.bnauth");
     let vault = empty();
     let group = vault.groups[0].id;
-    let vault = bnauth_core::prepare_import(
-        &vault,
-        "人工驗證器",
-        "",
-        group,
-        bnauth_core::parse_manual("3132333435363738393031323334353637383930", "", "").unwrap(),
-    )
-    .unwrap()
-    .candidate(&vault)
-    .unwrap();
+    let vault = sample(&vault, 0, "人工驗證器", "", ("", ""))
+        .candidate(&vault)
+        .unwrap();
     let exported = vault.export_group(group).unwrap();
-    for null_secret in [true, false] {
+    let group_bytes = native::encode_group(&exported).unwrap();
+    fs::write(&primary, &group_bytes).unwrap();
+    assert_eq!(
+        Repository::open(primary.clone()).err().unwrap(),
+        "E06：類型錯誤\n這是分組備份。\n請先用完整設定檔開啟 BNAuth，再使用「匯入單組備份」。"
+    );
+    assert_eq!(fs::read(&primary).unwrap(), *group_bytes);
+    enum InvalidFile {
+        LegacyV1,
+        NullSecret,
+        MissingSecret,
+    }
+    use InvalidFile::*;
+    for invalid in [LegacyV1, NullSecret, MissingSecret] {
         for (path, snapshot, read) in [
             (&primary, &vault, native::read_full as fn(&Path) -> _),
             (&group_file, &exported, native::read_group),
         ] {
             let mut json = serde_json::to_value(snapshot).unwrap();
             let record = json["authenticators"][0].as_object_mut().unwrap();
-            if null_secret {
-                *record.get_mut("secret").unwrap() = serde_json::Value::Null;
-            } else {
-                record.remove("secret").unwrap();
+            match invalid {
+                LegacyV1 => {
+                    record.remove("alias").unwrap();
+                    record.insert("group_id".into(), serde_json::json!(group));
+                    record.insert("sort_order".into(), 0.into());
+                    json.as_object_mut().unwrap().remove("group_memberships");
+                    json["schema_version"] = 1.into();
+                }
+                NullSecret => *record.get_mut("secret").unwrap() = serde_json::Value::Null,
+                MissingSecret => {
+                    record.remove("secret").unwrap();
+                }
             }
             let bytes = serde_json::to_vec_pretty(&json).unwrap();
             fs::write(path, &bytes).unwrap();
@@ -539,8 +620,6 @@ fn native_files_with_null_or_missing_secrets_are_rejected_and_preserved() {
 
 #[test]
 fn startup_cleans_recovery_files_with_a_readable_primary_or_restores_the_latest_valid_file() {
-    use std::os::windows::fs::OpenOptionsExt;
-
     let dir = TestDirectory::new();
     let residue = dir.0.join(format!(".BNAuth.bnauth.{}.tmp", Uuid::new_v4()));
     let bytes = native::encode(&empty()).unwrap();
@@ -585,11 +664,7 @@ fn startup_cleans_recovery_files_with_a_readable_primary_or_restores_the_latest_
 
     fs::rename(dir.vault(), dir.0.join("damaged-primary.bnauth")).unwrap();
     fs::rename(&recovery, dir.0.join("held-recovery.bnauth")).unwrap();
-    let occupied_rollback = OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .open(&rollback)
-        .unwrap();
+    let occupied_rollback = hold_open(&rollback, 0);
     let error = Repository::open(dir.vault()).err().unwrap();
     assert_eq!(error, ErrorCode::FileInUse.notice().to_string());
     assert!(!dir.vault().exists());
@@ -619,49 +694,59 @@ fn startup_cleans_recovery_files_with_a_readable_primary_or_restores_the_latest_
 }
 
 #[test]
-fn repository_mutex_child() {
-    let Some(path) = std::env::var_os("BNAUTH_STORAGE_LOCK_CHILD") else {
-        return;
-    };
-    assert_eq!(
-        Repository::open(PathBuf::from(path)).err(),
-        Some(ErrorCode::FileInUse.notice().to_string())
-    );
-}
-
-#[test]
 fn cross_process_global_mutex_rejects_second_writer() {
+    const CHILD: &str = "BNAUTH_STORAGE_LOCK_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        assert_eq!(
+            Repository::open(PathBuf::from(path)).err(),
+            Some(ErrorCode::FileInUse.notice().to_string())
+        );
+        return;
+    }
     let dir = TestDirectory::new();
     let (repo, _) = Repository::open(dir.vault()).unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("storage::tests::repository_mutex_child")
-        .env("BNAUTH_STORAGE_LOCK_CHILD", dir.vault())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+    let thread = std::thread::current();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", thread.name().unwrap(), "--nocapture"])
+        .env(CHILD, dir.vault())
+        .output()
         .unwrap();
-    assert!(status.success());
+    assert!(
+        output.status.success(),
+        "storage lock child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     drop(repo);
 }
 
 #[test]
 fn cleanup_retry_requires_manual_removal_of_changed_or_unverifiable_residue() {
-    for unverifiable_identity in [false, true] {
+    enum Change {
+        ChangedBytes,
+        HardLink,
+        ReplacedWithIdenticalBytes,
+    }
+    use Change::*;
+    for change in [ChangedBytes, HardLink, ReplacedWithIdenticalBytes] {
         let dir = TestDirectory::new();
         let (mut repo, _) = Repository::open(dir.vault()).unwrap();
         let original = repo.commit(&empty()).unwrap().snapshot;
-        let mut candidate = original.clone();
-        add_test_group(&mut candidate, "保存變更");
-        repo.fault = Some(Fault::PartialWriteAndCleanup);
-        assert!(repo.commit(&candidate).is_err());
-        let residue = repo.cleanup_pending[0].path.clone();
-        let external_link = dir.0.join("external-cleanup-copy.bin");
-        if unverifiable_identity {
-            // A hard link makes the ordinary-file identity check reject the stamp.
-            fs::hard_link(&residue, &external_link).unwrap();
-        } else {
-            fs::write(&residue, b"external replacement during pending cleanup").unwrap();
+        let candidate = group_edit(&original);
+        let residue = repo.fail_with_residue(&candidate);
+        let external = dir.0.join("external-cleanup-copy.bin");
+        match change {
+            ChangedBytes => {
+                let mut bytes = fs::read(&residue).unwrap();
+                bytes[0] ^= 1;
+                fs::write(&residue, bytes).unwrap();
+            }
+            HardLink => fs::hard_link(&residue, &external).unwrap(),
+            ReplacedWithIdenticalBytes => {
+                // Keep the original file alive so its ID cannot be reused.
+                fs::rename(&residue, &external).unwrap();
+                fs::copy(&external, &residue).unwrap();
+            }
         }
         let retained_bytes = fs::read(&residue).unwrap();
         let displayed_residue = dir.0.join(residue.file_name().unwrap());
@@ -684,92 +769,23 @@ fn cleanup_retry_requires_manual_removal_of_changed_or_unverifiable_residue() {
         assert!(!repo.cleanup_required());
         assert!(!repo.is_blocked());
         assert_eq!(native::read(&dir.vault()).unwrap().0, original);
-        let saved = repo.commit(&candidate).unwrap().snapshot;
-        candidate.revision += 1;
-        assert_eq!(saved, candidate);
-        if unverifiable_identity {
-            assert_eq!(fs::read(external_link).unwrap(), retained_bytes);
+        repo.commit_checked(&candidate);
+        if !matches!(change, ChangedBytes) {
+            assert_eq!(fs::read(external).unwrap(), retained_bytes);
         }
     }
 }
 
 #[test]
-fn cleanup_retry_rejects_a_different_file_even_with_identical_bytes() {
-    let dir = TestDirectory::new();
-    let (mut repo, _) = Repository::open(dir.vault()).unwrap();
-    let original = repo.commit(&empty()).unwrap().snapshot;
-    let mut candidate = original.clone();
-    add_test_group(&mut candidate, "保存變更");
-    repo.fault = Some(Fault::PartialWriteAndCleanup);
-    assert!(repo.commit(&candidate).is_err());
-    let residue = repo.cleanup_pending[0].path.clone();
-    let bytes = fs::read(&residue).unwrap();
-    // Keep the original inode alive so its file ID cannot be immediately reused.
-    let moved = dir.0.join("externally-moved-original.bin");
-    fs::rename(&residue, &moved).unwrap();
-    fs::write(&residue, &bytes).unwrap();
-    repo.fault = None;
-    let displayed_residue = dir.0.join(residue.file_name().unwrap());
-    let manual_delete = ErrorCode::DeleteFailed
-        .manual_delete(displayed_residue.display())
-        .to_string();
-    for _ in 0..2 {
-        assert_eq!(repo.retry_cleanup().unwrap_err(), manual_delete);
-        assert!(!repo.is_blocked());
-        assert!(repo.cleanup_required());
-        assert_eq!(fs::read(&residue).unwrap(), bytes);
-    }
-    fs::remove_file(&residue).unwrap();
-    repo.retry_cleanup().unwrap();
-    assert!(!repo.cleanup_required());
-    assert!(!repo.is_blocked());
-    let saved = repo.commit(&candidate).unwrap().snapshot;
-    candidate.revision += 1;
-    assert_eq!(saved, candidate);
-    assert_eq!(fs::read(moved).unwrap(), bytes);
-}
-
-#[test]
 fn temp_creation_error_keeps_primary_and_allows_retry_without_cleanup() {
-    for kind in [
-        std::io::ErrorKind::PermissionDenied,
-        std::io::ErrorKind::Other,
+    use std::io::ErrorKind;
+    for (kind, expected) in [
+        (ErrorKind::PermissionDenied, ErrorCode::PermissionDenied),
+        (ErrorKind::StorageFull, ErrorCode::DiskFull),
+        (ErrorKind::Other, ErrorCode::WriteFailed),
     ] {
         for existing in [false, true] {
-            let dir = TestDirectory::new();
-            let (mut repo, _) = Repository::open(dir.vault()).unwrap();
-            let candidate = if existing {
-                repo.commit(&empty()).unwrap().snapshot
-            } else {
-                empty()
-            };
-            let original = existing.then(|| fs::read(dir.vault()).unwrap());
-            let acknowledged = repo.current;
-
-            repo.fault = Some(Fault::TempCreate(kind));
-            let error = repo.commit(&candidate).unwrap_err();
-            let expected = if kind == std::io::ErrorKind::PermissionDenied {
-                ErrorCode::PermissionDenied
-            } else {
-                ErrorCode::WriteFailed
-            };
-            assert_eq!(error, expected.notice().to_string());
-            assert!(!repo.is_blocked());
-            assert!(!repo.cleanup_required());
-            assert!(find_remnants(&dir.0).unwrap().is_empty());
-            assert_eq!(repo.current, acknowledged);
-            if let Some(bytes) = original {
-                assert_eq!(fs::read(dir.vault()).unwrap(), bytes);
-                assert_primary_is_read_only(&dir.vault());
-            } else {
-                assert!(!dir.vault().exists());
-            }
-
-            repo.fault = None;
-            let saved = repo.commit(&candidate).unwrap().snapshot;
-            assert_eq!(saved.revision, candidate.revision + 1);
-            assert_eq!(native::read(&dir.vault()).unwrap().0, saved);
-            assert!(find_remnants(&dir.0).unwrap().is_empty());
+            assert_retryable_failure(Fault::TempCreate(kind), existing, expected);
         }
     }
 }
@@ -798,26 +814,26 @@ fn create_new_failure_does_not_delete_the_file_it_did_not_create() {
     );
 }
 
+fn remnant(dir: &TestDirectory, extension: &str) -> PathBuf {
+    find_remnants(&dir.0)
+        .unwrap()
+        .into_iter()
+        .find(|path| path.extension().is_some_and(|ext| ext == extension))
+        .unwrap_or_else(|| panic!("missing {extension} file"))
+}
+
 #[test]
 fn rollback_race_keeps_external_main_bytes_and_old_backup() {
     for existing in [false, true] {
         let dir = TestDirectory::new();
         let (mut repo, _) = Repository::open(dir.vault()).unwrap();
-        let candidate = if existing {
-            repo.commit(&empty()).unwrap().snapshot
-        } else {
-            empty()
-        };
+        let candidate = prepare_save(&mut repo, existing);
         let old = existing.then(|| fs::read(dir.vault()).unwrap());
         repo.fault = Some(Fault::ExternalChangeBeforeRecovery);
         assert!(repo.commit(&candidate).is_err());
         assert!(repo.blocked);
         let external_path = if existing {
-            find_remnants(&dir.0)
-                .unwrap()
-                .into_iter()
-                .find(|p| p.extension().is_some_and(|s| s == "recovery"))
-                .unwrap()
+            remnant(&dir, "recovery")
         } else {
             dir.vault()
         };
@@ -826,13 +842,9 @@ fn rollback_race_keeps_external_main_bytes_and_old_backup() {
             b"external recovery content"
         );
         if let Some(old) = old {
-            let rollback = find_remnants(&dir.0)
-                .unwrap()
-                .into_iter()
-                .find(|p| p.extension().is_some_and(|s| s == "rollback"))
-                .unwrap();
+            let rollback = remnant(&dir, "rollback");
             assert_eq!(fs::read(rollback).unwrap(), old);
-            repo.assert_acknowledged(&candidate);
+            repo.assert_acknowledged(&native::decode(&old).unwrap());
         } else {
             assert!(repo.current.is_none());
         }
@@ -866,12 +878,10 @@ fn verified_rollback_prevents_external_writes_through_post_commit_cleanup() {
     let dir = TestDirectory::new();
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
     let original = repo.commit(&empty()).unwrap().snapshot;
+    let candidate = group_edit(&original);
     repo.fault = Some(Fault::ExternalChangeBeforeCleanup);
-    let outcome = repo.commit(&original).unwrap();
-    assert_eq!(outcome.snapshot.revision, 2);
-    assert!(outcome.warning.is_none());
-    assert_eq!(native::read(&dir.vault()).unwrap().0, outcome.snapshot);
-    repo.assert_acknowledged(&outcome.snapshot);
+    let saved = repo.commit_checked(&candidate);
+    assert_eq!(native::read(&dir.vault()).unwrap().0, saved);
     assert!(!repo.blocked);
     assert!(!repo.cleanup_required());
     assert!(find_remnants(&dir.0).unwrap().is_empty());
@@ -898,15 +908,12 @@ fn primary_guard_swap_window_still_detects_byte_only_external_changes() {
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
     let original = repo.commit(&empty()).unwrap().snapshot;
     let compact = serde_json::to_vec(&original).unwrap();
+    let candidate = group_edit(&original);
     repo.fault = Some(Fault::ExternalReformatBeforeReplace);
-    assert!(repo.commit(&original).unwrap_err().contains("外部修改"));
+    assert!(repo.commit(&candidate).unwrap_err().contains("外部修改"));
     assert!(repo.is_blocked());
     repo.assert_acknowledged(&original);
-    let rollback = find_remnants(&dir.0)
-        .unwrap()
-        .into_iter()
-        .find(|path| path.extension().is_some_and(|ext| ext == "rollback"))
-        .unwrap();
+    let rollback = remnant(&dir, "rollback");
     assert_eq!(fs::read(rollback).unwrap(), compact);
     assert_primary_is_read_only(&dir.vault());
 }
@@ -916,11 +923,7 @@ fn primary_guard_reacquire_failure_preserves_unacknowledged_files_and_blocks() {
     for existing in [false, true] {
         let dir = TestDirectory::new();
         let (mut repo, _) = Repository::open(dir.vault()).unwrap();
-        let candidate = if existing {
-            repo.commit(&empty()).unwrap().snapshot
-        } else {
-            empty()
-        };
+        let candidate = prepare_save(&mut repo, existing);
         let previous = repo.current;
         repo.fault = Some(Fault::At(FaultPoint::ReacquirePrimary));
         assert!(
@@ -933,16 +936,11 @@ fn primary_guard_reacquire_failure_preserves_unacknowledged_files_and_blocks() {
         assert_eq!(repo.current, previous);
         let unacknowledged = fs::read(dir.vault()).unwrap();
         assert_eq!(
-            native::read(&dir.vault()).unwrap().0.revision,
-            candidate.revision + 1
+            native::decode(&unacknowledged).unwrap(),
+            expected_save(&candidate)
         );
         if existing {
-            assert!(
-                find_remnants(&dir.0)
-                    .unwrap()
-                    .iter()
-                    .any(|path| path.extension().is_some_and(|ext| ext == "rollback"))
-            );
+            remnant(&dir, "rollback");
         }
         repo.fault = None;
         assert!(repo.commit(&candidate).is_err());
@@ -956,20 +954,24 @@ fn primary_guard_reacquire_after_rollback_failure_retains_recovery_and_blocks() 
     let dir = TestDirectory::new();
     let (mut repo, _) = Repository::open(dir.vault()).unwrap();
     let original = repo.commit(&empty()).unwrap().snapshot;
+    let candidate = group_edit(&original);
     let old = fs::read(dir.vault()).unwrap();
     repo.fault = Some(Fault::ReadBackAndReacquire);
-    assert!(repo.commit(&original).unwrap_err().contains("恢復檔案保護"));
+    assert!(
+        repo.commit(&candidate)
+            .unwrap_err()
+            .contains("恢復檔案保護")
+    );
     assert!(repo.is_blocked());
     assert!(repo.primary_guard.is_none());
     repo.assert_acknowledged(&original);
     assert_eq!(fs::read(dir.vault()).unwrap(), old);
-    assert!(
-        find_remnants(&dir.0)
-            .unwrap()
-            .iter()
-            .any(|path| path.extension().is_some_and(|ext| ext == "recovery"))
+    let recovery = remnant(&dir, "recovery");
+    assert_eq!(
+        native::read(&recovery).unwrap().0,
+        expected_save(&candidate)
     );
     repo.fault = None;
-    assert!(repo.commit(&original).is_err());
+    assert!(repo.commit(&candidate).is_err());
     assert!(repo.retry_cleanup().is_err());
 }

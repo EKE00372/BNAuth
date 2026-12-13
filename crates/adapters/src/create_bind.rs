@@ -295,13 +295,12 @@ fn parse_created(bytes: &[u8]) -> Result<CreatedAuthenticator, CreateBindFailure
         .ok_or_else(uncertain_connection)?;
     let secret = Secret::from_hex(encoded).map_err(|_| uncertain_connection())?;
     let serial = reply.serial.ok_or_else(uncertain_connection)?;
-    let mut restore = Zeroizing::new(
+    let restore = Zeroizing::new(
         reply
             .restore_code
             .ok_or_else(uncertain_connection)?
-            .to_owned(),
+            .to_ascii_uppercase(),
     );
-    bnauth_core::submit_restore_input(&mut restore, true).map_err(|_| uncertain_connection())?;
     let material = RecoveryMaterial::new(serial, &restore).map_err(|_| uncertain_connection())?;
     Ok(CreatedAuthenticator { material, secret })
 }

@@ -2,6 +2,42 @@ use super::*;
 
 const RFC_SEED: &str = "3132333435363738393031323334353637383930";
 
+pub(super) fn add_group(vault: &mut VaultSnapshot, name: impl Into<String>) -> Uuid {
+    let id = Uuid::new_v4();
+    let sort_order = vault.groups.len() as u32;
+    vault.groups.push(Group {
+        id,
+        name: name.into(),
+        sort_order,
+        is_ungrouped: false,
+    });
+    id
+}
+
+pub(super) fn backup_vault(group_name: &str, description: &str) -> VaultSnapshot {
+    const T: i64 = 1_800_000_000_000;
+    let mut vault = VaultSnapshot::new_empty();
+    let group = add_group(&mut vault, group_name);
+    let mut material = parse_manual(RFC_SEED, "US-1234-5678-9012", "AbCd123456").unwrap();
+    for index in 0..3 {
+        let name = format!(" 原文標題 {index} ");
+        material.secret = Secret::from_bytes([index as u8; 20]);
+        let record = prepare_import(&vault, &name, description, group, material.clone())
+            .unwrap()
+            .record();
+        vault.append_authenticator(record, group, index);
+    }
+    vault.revision = 13;
+    vault.service_time_sync.battlenet = Some(TimeSyncRecord {
+        source: TIME_SOURCE.into(),
+        server_time_ms: T,
+        local_wall_ms_at_sample: T - 500,
+        offset_ms: 500,
+        rtt_ms: 20,
+    });
+    vault
+}
+
 fn material() -> ManualMaterial {
     parse_manual(RFC_SEED, "", "").unwrap()
 }
@@ -123,12 +159,14 @@ fn packed_manual_serial_still_requires_valid_text_and_serial_format() {
 
 #[test]
 fn invalid_manual_formats_are_rejected_without_prefix_fallback() {
+    let mut bad_suffix = packed74();
+    bad_suffix.replace_range(73.., "g");
     for input in [
         "<xml/>".to_string(),
         format!("{RFC_SEED}extra"),
         format!("0x{RFC_SEED}"),
         format!("{RFC_SEED}{}", "00".repeat(17)),
-        format!("{RFC_SEED}{}", "ff".repeat(17)),
+        bad_suffix,
         format!("{RFC_SEED}{}", "30".repeat(17)),
         "a".repeat(73),
         "a".repeat(75),
@@ -147,7 +185,7 @@ fn invalid_manual_formats_are_rejected_without_prefix_fallback() {
         assert!(normalize_serial(bad).is_err());
     }
     assert!(parse_manual(RFC_SEED, "", "code\nnew-line").is_err());
-    assert!(parse_manual(RFC_SEED, "", &"a".repeat(65)).is_err());
+    assert!(parse_manual(RFC_SEED, "", &"a".repeat(11)).is_err());
     assert!(
         parse_manual(RFC_SEED, "", "   ")
             .unwrap()
@@ -157,67 +195,14 @@ fn invalid_manual_formats_are_rejected_without_prefix_fallback() {
 }
 
 #[test]
-fn manual_import_reports_matching_groups_and_appends_independent_records() {
+fn recovery_cannot_duplicate_an_existing_secret_in_another_group() {
     let mut vault = one_entry();
-    vault.revision = 7;
-    vault.authenticators[0].serial = Some("US123456789012".into());
-    vault.authenticators[0].restore_code = Some("OtherGroup".into());
-    let another = Uuid::new_v4();
-    vault.groups.push(Group {
-        id: another,
-        name: "其他".into(),
-        sort_order: 1,
-        is_ungrouped: false,
-    });
-    let original = vault.clone();
-    let added = prepare_import(
-        &vault,
-        "另一分組的名稱",
-        "",
-        another,
-        parse_manual(&packed74(), "", "").unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        added.preview.matches,
-        vec![(
-            vault.groups[0].name.clone(),
-            vault.authenticators[0].name.clone(),
-        )]
-    );
-    let prior = added.candidate(&vault).unwrap();
-    let [foreign, local] = prior.authenticators.as_slice() else {
-        panic!("expected separate records in both groups");
-    };
-    assert_eq!(foreign, &vault.authenticators[0]);
-    assert_ne!(local.id, foreign.id);
-    assert_eq!(local.group_id, another);
-    assert_eq!(local.secret, foreign.secret);
-
-    let duplicate = parse_manual(RFC_SEED, "EU123456789012", "AbCd123456").unwrap();
-    let preview = prepare_import(&prior, "獨立名稱", "獨立備註", another, duplicate).unwrap();
-    let candidate = preview.candidate(&prior).unwrap();
-    let entry = &candidate.authenticators[2];
-    assert_eq!(
-        preview.preview.matches,
-        vec![
-            (vault.groups[0].name.clone(), foreign.name.clone()),
-            ("其他".into(), local.name.clone()),
-        ]
-    );
-    assert_ne!(entry.id, local.id);
-    assert_eq!(entry.group_id, another);
-    assert_eq!(entry.sort_order, 1);
-    assert_eq!(entry.name, "獨立名稱");
-    assert_eq!(entry.description, "獨立備註");
-    assert_eq!(entry.serial.as_deref(), Some("EU123456789012"));
-    assert_eq!(entry.restore_code.as_deref(), Some("AbCd123456"));
-    assert_eq!(
-        &candidate.authenticators[..2],
-        prior.authenticators.as_slice()
-    );
-    assert_eq!(candidate.revision, 7);
-    assert_eq!(vault, original, "Preview must not mutate live data");
+    let other = add_group(&mut vault, "其他");
+    let before = vault.clone();
+    for key in [material(), parse_manual(&packed74(), "", "").unwrap()] {
+        assert!(prepare_import(&vault, "另一組", "", other, key).is_err());
+    }
+    assert_eq!(vault, before);
 }
 
 #[test]
@@ -229,7 +214,6 @@ fn same_serial_with_a_different_key_is_not_a_duplicate_match() {
     let group = vault.groups[0].id;
     let other = parse_manual(&"ab".repeat(20), "US123456789012", "").unwrap();
     let preview = prepare_import(&vault, "旅行者", "", group, other).unwrap();
-    assert!(preview.preview.matches.is_empty());
     let candidate = preview.candidate(&vault).unwrap();
     assert_eq!(candidate.authenticators.len(), 2);
     assert_eq!(candidate.authenticators[0], original.authenticators[0]);
@@ -254,152 +238,177 @@ fn snapshot_roundtrip_preserves_unicode_nulls_whitespace_and_redacts_seed() {
     assert!(record.serial.is_none() && record.restore_code.is_none());
 }
 
-#[test]
-fn strict_dto_rejects_unknown_and_duplicate_fields() {
-    let vault = one_entry();
-    let mut json = serde_json::to_value(&vault).unwrap();
-    json["unknown"] = serde_json::json!(true);
-    assert!(serde_json::from_value::<VaultSnapshot>(json).is_err());
-    let mut json = serde_json::to_value(&vault).unwrap();
-    json["authenticators"][0]["unknown"] = serde_json::json!(true);
-    assert!(serde_json::from_value::<VaultSnapshot>(json).is_err());
-    let json = serde_json::to_string(&vault).unwrap();
-    let duplicate = json.replacen(
-        "\"schema_version\":1",
-        "\"schema_version\":1,\"schema_version\":1",
-        1,
-    );
-    assert!(serde_json::from_str::<VaultSnapshot>(&duplicate).is_err());
-    let invalid_secret = json.replace(RFC_SEED, &"z".repeat(40));
-    assert!(serde_json::from_str::<VaultSnapshot>(&invalid_secret).is_err());
+#[track_caller]
+fn assert_invalid(base: &VaultSnapshot, change: impl FnOnce(&mut VaultSnapshot)) {
+    let mut invalid = base.clone();
+    change(&mut invalid);
+    assert!(invalid.validate().is_err());
 }
 
 #[test]
 fn snapshot_rejects_relationship_corruption_and_unsupported_parameters() {
     let base = one_entry();
-    let mut changed = base.clone();
-    changed.groups.clear();
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    changed.groups[0].is_ungrouped = false;
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    changed.groups[0].sort_order = 1;
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    changed.authenticators[0].sort_order = 1;
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    changed.authenticators[0].group_id = Uuid::new_v4();
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    changed.authenticators[0].id = changed.groups[0].id;
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    changed.authenticators[0].digits = 6;
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    changed.authenticators[0].algorithm = "SHA256".into();
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    changed.authenticators[0].period_secs = 60;
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    changed.authenticators[0].name = " \t".into();
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    changed.scope = "group".into();
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    changed.schema_version = 2;
-    assert!(changed.validate().is_err());
-    let mut changed = base.clone();
-    let duplicate = changed.authenticators[0].clone();
+    assert_invalid(&base, |v| v.groups.clear());
+    assert_invalid(&base, |v| v.groups[0].is_ungrouped = false);
+    assert_invalid(&base, |v| v.groups[0].sort_order = 1);
+    assert_invalid(&base, |v| v.group_memberships[0].sort_order = 1);
+    assert_invalid(&base, |v| v.group_memberships[0].group_id = Uuid::new_v4());
+    assert_invalid(&base, |v| {
+        v.authenticators[0].id = v.groups[0].id;
+        v.group_memberships[0].authenticator_id = v.authenticators[0].id;
+    });
+    assert_invalid(&base, |v| v.authenticators[0].digits = 6);
+    assert_invalid(&base, |v| v.authenticators[0].algorithm = "SHA256".into());
+    assert_invalid(&base, |v| v.authenticators[0].period_secs = 60);
+    assert_invalid(&base, |v| v.authenticators[0].name = " \t".into());
+    assert_invalid(&base, |v| v.scope = "group".into());
+    assert_invalid(&base, |v| v.schema_version = 1);
+    let mut changed = base;
+    let mut duplicate = changed.authenticators[0].clone();
+    duplicate.secret = Secret::from_bytes([2; 20]);
     changed.authenticators.push(duplicate);
-    assert!(changed.validate().is_err());
+    assert_eq!(changed.validate().unwrap_err(), "驗證器識別碼為空或重複。");
 }
 
 #[test]
-fn exact_text_byte_limits_and_above_limit_are_enforced() {
+fn editor_limits_are_enforced_for_vault_and_backup_files() {
     let mut vault = one_entry();
-    vault.authenticators[0].name = "a".repeat(MAX_NAME_BYTES);
-    vault.authenticators[0].description = "b".repeat(MAX_DESCRIPTION_BYTES);
-    vault.validate().unwrap();
-    vault.authenticators[0].name.push('a');
-    assert!(vault.validate().is_err());
-    vault.authenticators[0].name.pop();
-    vault.authenticators[0].description.push('b');
-    assert!(vault.validate().is_err());
-    vault.authenticators[0].description.pop();
-    vault.groups.push(Group {
-        id: Uuid::new_v4(),
-        name: "g".repeat(MAX_GROUP_NAME_BYTES),
-        sort_order: 1,
-        is_ungrouped: false,
-    });
+    vault.authenticators[0].name = "甲".repeat(256);
+    vault.authenticators[0].description = "😀".repeat(256);
+    vault.authenticators[0].alias = "𠮷".repeat(256);
+    let group = vault.export_group(vault.groups[0].id).unwrap();
+    let corrupt = ErrorCode::CorruptFile.notice().to_string();
+    for (mut file, is_group) in [(vault.clone(), false), (group, true)] {
+        ValidatedBackup::new(file.clone(), is_group).unwrap();
+        file.authenticators[0].name.push('a');
+        assert_eq!(
+            ValidatedBackup::new(file.clone(), is_group).unwrap_err(),
+            corrupt
+        );
+        file.authenticators[0].name.pop();
+        file.authenticators[0].description.push('b');
+        assert_eq!(
+            ValidatedBackup::new(file.clone(), is_group).unwrap_err(),
+            corrupt
+        );
+        file.authenticators[0].description.pop();
+        file.authenticators[0].alias.push('a');
+        assert_eq!(
+            ValidatedBackup::new(file.clone(), is_group).unwrap_err(),
+            corrupt
+        );
+        file.authenticators[0].alias.pop();
+        for invalid in ["", "ABC123456!", "ABC12345678"] {
+            file.authenticators[0].restore_code = Some(invalid.into());
+            assert_eq!(
+                ValidatedBackup::new(file.clone(), is_group).unwrap_err(),
+                corrupt
+            );
+        }
+    }
+    add_group(&mut vault, "界".repeat(12));
     vault.validate().unwrap();
     vault.groups[1].name.push('g');
     assert!(vault.validate().is_err());
-    let mut vault = one_entry();
-    vault.authenticators[0].name = "甲".repeat(342);
-    assert!(vault.validate().is_err());
 }
 
 #[test]
-fn exact_group_entry_and_global_limits_are_enforced() {
-    let mut vault = VaultSnapshot::new_empty();
-    for index in 1..MAX_GROUPS {
-        vault.groups.push(Group {
-            id: Uuid::new_v4(),
-            name: format!("分組{index}"),
-            sort_order: index as u32,
-            is_ungrouped: false,
-        });
+fn v2_accepts_large_tables_with_independent_group_positions() {
+    let mut vault = one_entry();
+    for index in 1..22 {
+        add_group(&mut vault, format!("分組{index}"));
     }
-    vault.validate().unwrap();
-    vault.groups.push(Group {
-        id: Uuid::new_v4(),
-        name: "超出".into(),
-        sort_order: 20,
-        is_ungrouped: false,
+    for index in 1..1_000 {
+        let mut record = vault.authenticators[0].clone();
+        record.id = Uuid::new_v4();
+        record.secret = Secret::from_hex(&format!("{index:040x}")).unwrap();
+        vault.append_authenticator(record, vault.groups[0].id, index);
+    }
+    vault.group_memberships.push(GroupMembership {
+        group_id: vault.groups[1].id,
+        authenticator_id: vault.authenticators.last().unwrap().id,
+        sort_order: 0,
     });
-    assert!(vault.validate().is_err());
-    vault.groups.pop();
-    let prototype = one_entry().authenticators.remove(0);
-    for group_index in 0..10 {
-        for index in 0..MAX_GROUP_ENTRIES {
-            let mut entry = prototype.clone();
-            entry.id = Uuid::new_v4();
-            entry.group_id = vault.groups[group_index].id;
-            entry.sort_order = index as u32;
-            vault.authenticators.push(entry);
-        }
+    let json = serde_json::to_vec(&vault).unwrap();
+    let decoded: VaultSnapshot = serde_json::from_slice(&json).unwrap();
+    decoded.validate().unwrap();
+    assert_eq!(decoded, vault);
+}
+
+#[test]
+fn membership_and_alias_integrity_in_external_files() {
+    let one = one_entry();
+    let mut two = prepare_import(
+        &one,
+        "同名",
+        "",
+        one.groups[0].id,
+        parse_manual(&"ab".repeat(20), "", "").unwrap(),
+    )
+    .unwrap()
+    .candidate(&one)
+    .unwrap();
+    two.authenticators[0].alias = "烤咕咕-A".into();
+    two.authenticators[1].alias = "烤咕咕-a".into();
+    two.validate().unwrap();
+    for alias in [
+        "烤咕咕-A",
+        "　",
+        "Ｂ",
+        "２",
+        "！",
+        "α",
+        "🙂",
+        &"甲".repeat(257),
+    ] {
+        let mut invalid = two.clone();
+        invalid.authenticators[1].alias = alias.into();
+        assert!(invalid.validate().is_err(), "{alias}");
     }
-    vault.validate().unwrap();
-    assert!(prepare_import(&vault, "超出", "", vault.groups[10].id, material()).is_err());
-    let mut extra = prototype;
-    extra.id = Uuid::new_v4();
-    extra.group_id = vault.groups[10].id;
-    extra.sort_order = 0;
-    vault.authenticators.push(extra);
-    assert!(vault.validate().is_err());
-    vault.authenticators.pop();
-    vault.authenticators.last_mut().unwrap().group_id = vault.groups[0].id;
-    vault.authenticators.last_mut().unwrap().sort_order = 100;
-    assert!(vault.validate().is_err());
+    assert!(validate_alias(&"简".repeat(256)).is_ok());
+    assert_invalid(&two, |v| {
+        v.authenticators[1].secret = two.authenticators[0].secret.clone()
+    });
+    assert_invalid(&two, |v| {
+        v.group_memberships.pop();
+    });
+    let mut invalid = two.clone();
+    invalid.group_memberships.push(GroupMembership {
+        authenticator_id: Uuid::new_v4(),
+        sort_order: 2,
+        ..two.group_memberships[1]
+    });
+    assert_eq!(invalid.validate().unwrap_err(), "分組關聯的驗證器不存在。");
+    for order in [0, u32::MAX] {
+        assert_invalid(&two, |v| v.group_memberships[1].sort_order = order);
+    }
+    let duplicate = GroupMembership {
+        sort_order: 2,
+        ..two.group_memberships[0]
+    };
+    two.group_memberships.push(duplicate);
+    assert_eq!(two.validate().unwrap_err(), "同一分組內的驗證器重複。");
+}
+
+#[test]
+fn group_name_limit_counts_half_width_and_full_width_characters() {
+    for exact in [
+        "魔獸世界台服正式服公會團",
+        "WorldOfWarcraftGuildTeam",
+        "ＧＲＯＵＰ１２３４５６７",
+        " Ａ組-test 123456789012 ",
+        "ｶﾀｶﾅ".repeat(6).as_str(),
+    ] {
+        assert!(!group_name_too_long(exact), "{exact}");
+        assert!(group_name_too_long(&format!("{exact} ")), "{exact}");
+    }
 }
 
 #[test]
 fn group_name_uniqueness_matches_gui_case_and_whitespace_rules() {
     let mut vault = VaultSnapshot::new_empty();
     for name in [" Main ", "mAiN"] {
-        let sort_order = vault.groups.len() as u32;
-        vault.groups.push(Group {
-            id: Uuid::new_v4(),
-            name: name.into(),
-            sort_order,
-            is_ungrouped: false,
-        });
+        add_group(&mut vault, name);
     }
     vault.validate().unwrap();
     vault.groups[2].name = " mAiN ".into();

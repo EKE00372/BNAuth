@@ -1,4 +1,4 @@
-use bnauth_core::{Authenticator, ErrorCode, Secret};
+use bnauth_core::{Authenticator, ErrorCode, Secret, Uuid};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -42,7 +42,7 @@ impl PreviewCode {
 #[derive(Default)]
 pub struct OtpCache {
     step: Option<i64>,
-    codes: HashMap<Secret, Arc<DisplayCode>>,
+    codes: HashMap<Uuid, Arc<DisplayCode>>,
     #[cfg(test)]
     pub calculations: usize,
     #[cfg(test)]
@@ -50,6 +50,10 @@ pub struct OtpCache {
 }
 
 impl OtpCache {
+    pub(crate) fn remove(&mut self, id: Uuid) {
+        self.codes.remove(&id);
+    }
+
     pub fn clear(&mut self) {
         #[cfg(test)]
         {
@@ -70,7 +74,7 @@ impl OtpCache {
             self.codes.clear();
             self.step = Some(step);
         }
-        if let Some(code) = self.codes.get(&record.secret) {
+        if let Some(code) = self.codes.get(&record.id) {
             return Arc::clone(code);
         }
         #[cfg(test)]
@@ -78,7 +82,7 @@ impl OtpCache {
             self.calculations += 1;
         }
         let code = Arc::new(DisplayCode::new(&record.secret, now_ms));
-        self.codes.insert(record.secret.clone(), Arc::clone(&code));
+        self.codes.insert(record.id, Arc::clone(&code));
         code
     }
 }
@@ -87,23 +91,11 @@ impl OtpCache {
 mod tests {
     use super::*;
 
-    fn record() -> Authenticator {
-        let vault = bnauth_core::VaultSnapshot::new_empty();
-        bnauth_core::prepare_import(
-            &vault,
-            "人工測試",
-            "",
-            vault.groups[0].id,
-            bnauth_core::parse_manual("3132333435363738393031323334353637383930", "", "").unwrap(),
-        )
-        .unwrap()
-        .record()
-    }
-
     #[test]
     fn computes_once_per_record_and_refreshes_for_forward_and_backward_clock_steps() {
         let mut cache = OtpCache::default();
-        let record = record();
+        let record =
+            crate::test_support::record("人工測試", "", "3132333435363738393031323334353637383930");
         let start = 1_800_000_000_000;
         let expected = |time| bnauth_core::totp(&record.secret, time).unwrap();
         assert_eq!(cache.code(&record, start), expected(start));
@@ -118,5 +110,4 @@ mod tests {
         assert_eq!(cache.calculations, 3);
         assert_eq!(cache.codes.len(), 1);
     }
-
 }
