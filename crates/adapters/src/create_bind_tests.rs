@@ -69,7 +69,7 @@ fn bearer_reply_requires_a_usable_nonempty_token() {
         br#"{}"#.as_slice(),
         br#"{"access_token":""}"#,
         br#"{"access_token":123}"#,
-        br#"{"access_token":"private\r\nheader"}"#,
+        br#"{"access_token":"private token"}"#,
         br#"{"access_token":"one","access_token":"two"}"#,
         br#"{"access_token":"unterminated"#,
     ] {
@@ -149,7 +149,8 @@ fn create_bind_replies_share_response_size_and_depth_limits() {
         Some(CONNECTION_NOTICE)
     );
     let deep = format!(
-        "{{\"deviceSecret\":\"{SEED}\",\"future\":{}0{}}}",
+        "{{\"serial\":\"US-1234-5678-9012\",\"restoreCode\":\"AB12CD34EF\",\
+         \"deviceSecret\":\"{SEED}\",\"future\":{}0{}}}",
         "[".repeat(MAX_JSON_DEPTH),
         "]".repeat(MAX_JSON_DEPTH)
     );
@@ -165,10 +166,11 @@ fn create_bind_replies_share_response_size_and_depth_limits() {
 fn create_bind_statuses_use_shared_http_errors_and_expired_jobs_do_not_connect() {
     assert!(check_status(200).is_ok());
     assert!(check_status(201).is_ok());
-    for status in [204, 307, 401, 403, 500] {
+    assert_eq!(check_status(204).unwrap_err(), CONNECTION_NOTICE);
+    for status in [307, 401, 403, 404, 500, 503] {
         assert_eq!(
             check_status(status).unwrap_err(),
-            ErrorCode::http(status).to_string()
+            format!("E12：HTTP 錯誤，服務回傳 HTTP {status}。")
         );
     }
     assert_eq!(

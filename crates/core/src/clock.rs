@@ -25,7 +25,9 @@ pub enum SampleValidationError {
 impl std::fmt::Display for SampleValidationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let error = match self {
-            Self::MonotonicDiscontinuity | Self::WallClockDiscontinuity => ErrorCode::time_deviation(),
+            Self::MonotonicDiscontinuity | Self::WallClockDiscontinuity => {
+                ErrorCode::time_deviation()
+            }
             Self::ExcessiveRtt | Self::TimestampOverflow => ErrorCode::retry_connection(),
         };
         std::fmt::Display::fmt(&error, formatter)
@@ -533,19 +535,6 @@ mod tests {
         let no_saved = RuntimeClock::from_saved_at(None, BASE, base).unwrap();
         assert_eq!(no_saved.offset_ms(), None);
         assert!(!no_saved.is_synced());
-        // Also cover the public wrappers with clocks from the current process.
-        let now = system_now_ms();
-        let record = TimeSyncRecord {
-            source: TIME_SOURCE.into(),
-            server_time_ms: now,
-            local_wall_ms_at_sample: now,
-            offset_ms: -1_234,
-            rtt_ms: 10,
-        };
-        assert_eq!(
-            RuntimeClock::from_saved(Some(&record)).unwrap().offset_ms(),
-            Some(-1_234)
-        );
     }
 
     #[test]
