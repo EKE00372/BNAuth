@@ -177,15 +177,15 @@ fn restricted_vault_allows_removal_but_blocks_edit_copy_and_move() {
         assert_eq!(ui.app.selected.len(), 2);
         click_label(&mut ui, "移動");
         assert_eq!(egui::Popup::is_any_open(&ui.ctx), !limited);
-        assert_eq!(ui.points("空白目標    0").is_empty(), limited);
+        assert_eq!(ui.points("空白目標  (0)").is_empty(), limited);
         if !limited {
             click_visible(&mut ui, outside);
         }
         for action in ["移動至分組", "複製到分組"] {
             open_first_row(&mut ui);
             hover_submenu(&mut ui, action);
-            assert_eq!(ui.points("空白目標    0").is_empty(), limited, "{action}");
-            assert!(ui.points("常用    1").is_empty(), "{action}");
+            assert_eq!(ui.points("空白目標  (0)").is_empty(), limited, "{action}");
+            assert!(ui.points("常用  (1)").is_empty(), "{action}");
             click_visible(&mut ui, outside);
         }
     }

@@ -384,9 +384,9 @@ fn batch_move_offers_only_groups_that_will_receive_records_and_saves_once() {
         let original_order = ui.app.model.filtered(ui.app.model.groups[0].id, "", false);
         advance_visible(&mut ui, 4);
         click_label(&mut ui, "移動");
-        assert!(ui.points("預設    2").is_empty());
-        assert!(ui.points("已含部分成員    1").is_empty());
-        let target_item = ui.point("移動目標    0");
+        assert!(ui.points("預設  (2)").is_empty());
+        assert!(ui.points("已含部分成員  (1)").is_empty());
+        let target_item = ui.point("移動目標  (0)");
         assert_eq!(gate.commits(), 0);
         click_visible(&mut ui, target_item);
         wait_hidden(&mut ui, false);
@@ -409,7 +409,7 @@ fn batch_move_offers_only_groups_that_will_receive_records_and_saves_once() {
             assert_eq!(gate.commits(), 1);
 
             click_label(&mut ui, "移動");
-            click_label(&mut ui, "移動目標    0");
+            click_label(&mut ui, "移動目標  (0)");
             wait_hidden(&mut ui, false);
         }
         assert_eq!(gate.commits(), 1 + usize::from(fail_first_move));
@@ -453,10 +453,10 @@ fn row_copy_menu_saves_one_link_and_keeps_the_source() {
     assert!(ui.points("從分組移除").is_empty());
     for action in ["移動至分組", "複製到分組"] {
         hover_submenu(&mut ui, action);
-        assert!(ui.points("預設    1").is_empty());
-        assert!(!ui.points("複製目標    1").is_empty());
+        assert!(ui.points("預設  (1)").is_empty());
+        assert!(!ui.points("複製目標  (1)").is_empty());
     }
-    click_label(&mut ui, "複製目標    1");
+    click_label(&mut ui, "複製目標  (1)");
     wait_runtime(&mut ui);
     assert!(ui.app.runtime.app.has_pending());
     assert_eq!(ui.app.model.entries.len(), 2);

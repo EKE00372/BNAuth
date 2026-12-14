@@ -238,7 +238,7 @@ fn delete_on_mouse_release_cannot_reuse_selection_after_move_or_removal() {
             let pos = ui.point(if action == "從分組移除" {
                 action
             } else {
-                "Drag Target    0"
+                "Drag Target  (0)"
             });
             frame(&mut ui, click_events(pos, Primary, true));
             pos

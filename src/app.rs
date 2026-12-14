@@ -1573,7 +1573,7 @@ impl BnAuthApp {
                                                 rename_response = Some(output.response);
                                             }
                                         } else {
-                                            let label = format!("{}  ({count})", g.name);
+                                            let label = group_count_label(&g.name, count);
                                             let group_name = ui
                                                 .add_sized(
                                                     [name_width, 28.0],
@@ -2082,6 +2082,10 @@ fn clipped_button_label(ui: &egui::Ui, text: &str, width: f32) -> egui::WidgetTe
         .into()
 }
 
+fn group_count_label(name: &str, count: usize) -> String {
+    format!("{name}  ({count})")
+}
+
 fn group_picker(
     ui: &mut egui::Ui,
     model: &VaultModel,
@@ -2097,7 +2101,7 @@ fn group_picker(
         }
         let button = match selected {
             Some(id) => egui::Button::selectable(id == group.id, ()).left_text(group.name.as_str()),
-            None => egui::Button::new(format!("{}    {}", group.name, model.group_count(group.id))),
+            None => egui::Button::new(group_count_label(&group.name, model.group_count(group.id))),
         };
         let response = ui.add(
             button
