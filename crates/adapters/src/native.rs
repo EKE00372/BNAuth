@@ -8,6 +8,7 @@ use serde::{Serialize, Serializer};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, Write},
     path::Path,
@@ -76,6 +77,7 @@ pub fn encode_aliases_from_validated(
     }
 
     service_time_sync.validate()?;
+    validate_alias_commands(authenticators)?;
     encode_validated(&AliasTable {
         service_time_sync,
         authenticators,
@@ -91,6 +93,40 @@ fn serialize_alias_clock<S: Serializer>(
     } else {
         // Only the alias table defaults to local time. No sample was taken.
         serde_json::json!({ "battlenet": { "offset_ms": 0 } }).serialize(serializer)
+    }
+}
+
+fn validate_alias_commands(records: &[Authenticator]) -> Result<(), String> {
+    let mut commands = HashMap::new();
+    let mut errors = Vec::new();
+    for record in records {
+        let alias = &record.alias;
+        if alias.is_empty() {
+            continue;
+        }
+        if alias == "-" {
+            errors.push(format!("「{}」的別名不能只有「-」。", record.name));
+            continue;
+        }
+        let command = if alias.starts_with('-') {
+            alias.clone()
+        } else {
+            format!("-{alias}")
+        };
+        if let Some(previous) = commands.insert(command, record) {
+            errors.push(format!(
+                "「{}」的別名「{}」與「{}」的別名「{}」對應相同指令。",
+                previous.name, previous.alias, record.name, alias
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "以下別名無法用於 QQBot，請修改後再匯出。\n{}",
+            errors.join("\n")
+        ))
     }
 }
 

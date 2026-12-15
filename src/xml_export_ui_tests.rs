@@ -128,6 +128,43 @@ fn start_export(ui: &mut GroupUi, format: Format) {
 }
 
 #[test]
+fn alias_export_reports_all_command_conflicts_without_replacing_the_file() {
+    let directory = export_directory();
+    let path = directory.join("alias.json");
+    std::fs::write(&path, b"previous contents").unwrap();
+    let mut source = bnauth_core::VaultSnapshot::new_empty();
+    for (name, alias) in [
+        ("甲", "abc"),
+        ("乙", "-abc"),
+        ("丙", "-"),
+        ("丁", "-測試"),
+        ("戊", "測試"),
+    ] {
+        crate::test_support::add_sample(&mut source, 0, name, "");
+        source.authenticators.last_mut().unwrap().alias = alias.into();
+    }
+    source.validate().unwrap();
+    let mut ui = GroupUi::new();
+    ui.use_memory_vault(source.clone());
+    ui.app.runtime.path = directory.join("BNAuth.bnauth");
+    ui.app.open_export(&ui.ctx, ExportTarget::Aliases);
+    start_export(&mut ui, Format::AliasJson);
+    finish_export(&mut ui);
+    ui.advance(3);
+    let error = "以下別名無法用於 QQBot，請修改後再匯出。\n\
+                 「甲」的別名「abc」與「乙」的別名「-abc」對應相同指令。\n\
+                 「丙」的別名不能只有「-」。\n\
+                 「丁」的別名「-測試」與「戊」的別名「測試」對應相同指令。";
+    assert_eq!(ui.points(error).len(), 1);
+    ui.click(ui.point("×"));
+    assert!(ui.app.dialog.is_none());
+    assert_eq!(ui.app.runtime.app.current.as_deref(), Some(&source));
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous contents");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[test]
 fn read_only_exports_use_committed_memberships_without_saving() {
     let directory = export_directory();
     let mut ui = GroupUi::new();
@@ -146,8 +183,9 @@ fn read_only_exports_use_committed_memberships_without_saving() {
     for slot in 2..24 {
         crate::test_support::add_sample(&mut source, 0, &format!("驗證器 {slot:02}"), "私人備註");
     }
-    source.authenticators[7].alias = "Alias-Z".into();
-    source.authenticators[22].alias = "Alias-B".into();
+    source.authenticators[1].alias = "abc".into();
+    source.authenticators[7].alias = "-ABC".into();
+    source.authenticators[22].alias = "--abc".into();
     ui.use_memory_vault(source.clone());
     let alias_slots = [1, 7, 22];
     ui.app.runtime.path = directory.join("BNAuth.bnauth");
