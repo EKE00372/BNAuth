@@ -227,7 +227,11 @@ fn read_only_exports_use_committed_memberships_without_saving() {
             Format::AliasJson => {
                 let json = std::str::from_utf8(&bytes).unwrap();
                 assert!(!json.contains("previous contents"));
-                assert!(json.contains(r#""battlenet": null"#));
+                let (clock, _) = json.split_once(r#""authenticators""#).unwrap();
+                assert_eq!(
+                    clock.split_whitespace().collect::<String>(),
+                    r#"{"service_time_sync":{"battlenet":{"offset_ms":0}},"#
+                );
                 let mut rows = json.split(r#""secret""#).skip(1);
                 for slot in alias_slots {
                     let record = &source.authenticators[slot];

@@ -69,6 +69,7 @@ pub fn encode_aliases_from_validated(
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     #[derive(Serialize)]
     struct AliasTable<'a> {
+        #[serde(serialize_with = "serialize_alias_clock")]
         service_time_sync: &'a ServiceTimeSync,
         #[serde(serialize_with = "serialize_aliases")]
         authenticators: &'a [Authenticator],
@@ -79,6 +80,18 @@ pub fn encode_aliases_from_validated(
         service_time_sync,
         authenticators,
     })
+}
+
+fn serialize_alias_clock<S: Serializer>(
+    sync: &ServiceTimeSync,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if sync.battlenet.is_some() {
+        sync.serialize(serializer)
+    } else {
+        // Only the alias table defaults to local time. No sample was taken.
+        serde_json::json!({ "battlenet": { "offset_ms": 0 } }).serialize(serializer)
+    }
 }
 
 fn serialize_aliases<S: Serializer>(
