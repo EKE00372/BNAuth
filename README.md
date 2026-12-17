@@ -2,12 +2,12 @@
 
 Windows x64 戰網驗證器管理工具。免安裝，在本機產生八位驗證碼，每 30 秒更新。
 
-[**下載 BNAuth.exe**](https://github.com/EKE00372/BNAuth/releases/download/v0.6.0/BNAuth.exe) · [v0.6.0 版本說明](.github/release-notes/v0.6.0.md) · [歷史版本](https://github.com/EKE00372/BNAuth/releases)
+[**下載 BNAuth.exe**](https://github.com/EKE00372/BNAuth/releases/download/v0.6.1/BNAuth.exe) · [v0.6.1 版本說明](.github/release-notes/v0.6.1.md) · [歷史版本](https://github.com/EKE00372/BNAuth/releases)
 
 > [!IMPORTANT]
-> **v0.6.0 只接受 v2 設定檔和備份，無法直接讀取或轉換舊版資料。**
+> **從 v0.6.0 升級**　關閉程式後直接替換 `BNAuth.exe`，原有的 v2 設定檔和備份可繼續使用。
 >
-> 請保留舊版程式和資料，將新版放在另一個空資料夾。從 v0.5.0 搬移時，在舊版的「查看資料」複製長密鑰，再到新版選「從密鑰恢復」，逐筆匯入。序號、還原碼及備註需另行填寫。
+> **從 v0.5.0 或更早版本搬移**　新版只接受 v2 設定檔和備份，無法直接讀取或轉換舊版資料。請保留舊版程式和資料，將新版放在另一個空資料夾。[逐筆搬移步驟](.github/release-notes/v0.6.0.md#從-v050-搬移)
 
 ## 開始使用
 
@@ -56,6 +56,12 @@ Windows x64 戰網驗證器管理工具。免安裝，在本機產生八位驗�
 | 匯出 WinAuth2 XML | `驗證器名稱.xml` | 單筆驗證器，不含別名及分組。 |
 
 **`alias.json` 會直接取代同名檔案。** 其餘三種可修改檔名，重名時自動加上 `(2)`、`(3)`。用 WinAuth2 重新保存 XML 會丟失 BNAuth 附加資料，請保留原檔。
+
+### 匯出別名資料表
+
+- **校時**　沒有有效校時紀錄時，`alias.json` 的偏移量寫入 `0`，QQBot 使用本機時間。匯出不會改變 BNAuth 的校時狀態。
+- **QQBot 指令**　比對指令時，未以半形 `-` 開頭的別名會先補上 `-`。指令區分大小寫，例如 `abc` 和 `-abc` 都對應 `-abc`，而 `ABC` 對應 `-ABC`。別名仍按原文匯出。
+- **匯出失敗**　若別名只有 `-` 或指令重複，視窗會列出所有相關驗證器和原因，原檔保持不變。關閉視窗，修改列出的別名後再匯出。
 
 ### 匯入與還原
 
